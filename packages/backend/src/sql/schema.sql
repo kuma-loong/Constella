@@ -106,3 +106,7 @@ CREATE TABLE IF NOT EXISTS raw_snapshots (
   node_id TEXT NOT NULL,
   payload_json TEXT NOT NULL
 );
+
+-- Maintenance closes stale running sessions every 30 minutes.
+CREATE INDEX IF NOT EXISTS idx_running_sessions_last_seen
+  ON process_sessions(last_seen_at) WHERE status = 'running';
