@@ -44,20 +44,31 @@ export function connectLive(options: {
     received = false;
     invalidMessage = false;
     const protocol = location.protocol === "https:" ? "wss" : "ws";
-    const current = new WebSocket(`${protocol}://${location.host}/ws/cluster`);
+    const encoding = typeof DecompressionStream === "function" ? "?encoding=gzip" : "";
+    const current = new WebSocket(`${protocol}://${location.host}/ws/cluster${encoding}`);
     socket = current;
     const active = () => !stopped && socket === current;
     options.state("connecting");
-    current.addEventListener("message", event => {
+    let latestFrame = 0;
+    let deliveredFrame = 0;
+    current.addEventListener("message", async event => {
       if (!active() || !available()) return;
       lastMessage = Date.now();
-      received = true;
+      const frame = ++latestFrame;
       try {
-        options.message(event.data);
+        // An older manager still sends text when a client requests gzip.
+        const text = typeof event.data === "string" ? event.data : await new Response(
+          (event.data as Blob).stream().pipeThrough(new DecompressionStream("gzip")),
+        ).text();
+        if (!active() || !available() || frame < deliveredFrame) return;
+        deliveredFrame = frame;
+        options.message(text);
+        received = true;
         invalidMessage = false;
         failures = 0;
         options.state("live");
       } catch {
+        if (!active() || frame < deliveredFrame) return;
         options.state("error");
         if (!invalidMessage) void probe(false);
         invalidMessage = true;

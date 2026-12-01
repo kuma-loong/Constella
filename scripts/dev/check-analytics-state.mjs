@@ -36,7 +36,7 @@ try {
       await route.fulfill({json: payload});
     });
     await context.route('**/*', async route => new URL(route.request().url()).origin === base ? route.fallback() : route.abort());
-    await context.routeWebSocket('**/ws/cluster', ws => ws.send(JSON.stringify(snapshot)));
+    await context.routeWebSocket('**/ws/cluster*', ws => ws.send(JSON.stringify(snapshot)));
     const page = await context.newPage();
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(base + '/jobs');

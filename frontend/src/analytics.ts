@@ -13,7 +13,7 @@ import {
   formatTime,
 } from "./format";
 import uPlot from "uplot";
-import { fetchJson, RequestError } from "./requests";
+import { fetchJson, HistoryTimeout, RequestError } from "./requests";
 import "uplot/dist/uPlot.min.css";
 
 export type Route =
@@ -291,6 +291,8 @@ export function createAnalyticsController({
   let overviewLoading = false;
   let overviewError = "";
   let overviewRequest: AbortController | null = null;
+  let overviewPendingRange = "";
+  let overviewRetryTimer = 0;
   let overviewLoadedAt = 0;
   let nodeRange = "24h";
   let nodeMetric: NodeMetric = "avg_gpu_utilization";
@@ -333,6 +335,7 @@ export function createAnalyticsController({
   function handleClick(target: HTMLButtonElement) {
     const action = target.dataset.analyticsAction;
     if (action === "overview-range" && target.dataset.range) {
+      if (overviewRange === target.dataset.range) return true;
       overviewRange = target.dataset.range;
       overviewPayload = null;
       overviewKey = "";
@@ -401,6 +404,8 @@ export function createAnalyticsController({
       return true;
     }
     if (action === "overview-refresh") {
+      overviewRequest?.abort();
+      overviewRequest = null;
       overviewKey = "";
       void fetchOverview();
       return true;
@@ -488,12 +493,15 @@ export function createAnalyticsController({
     jobCurveKey = "";
   }
 
-  async function fetchOverview(force = false) {
+  async function fetchOverview(force = false, failures = 0) {
+    window.clearTimeout(overviewRetryTimer);
     const key = overviewRange;
     if (!force && overviewKey === key && Date.now() - overviewLoadedAt < 60_000) return;
+    if (overviewRequest && overviewPendingRange === key) return;
     overviewRequest?.abort();
     const request = new AbortController();
     overviewRequest = request;
+    overviewPendingRange = key;
     overviewKey = "";
     overviewLoading = true;
     overviewError = "";
@@ -501,7 +509,7 @@ export function createAnalyticsController({
     try {
       const payload = await fetchJson<OverviewAnalytics>(
         `/api/analytics/overview?range=${encodeURIComponent(overviewRange)}`,
-        { signal: request.signal, headers: requestHeaders },
+        { signal: request.signal, headers: requestHeaders, monitorDownload: true },
       );
       if (overviewRequest !== request) return;
       overviewPayload = payload;
@@ -510,9 +518,22 @@ export function createAnalyticsController({
     } catch (error) {
       if (overviewRequest !== request || request.signal.aborted) return;
       if (error instanceof RequestError && error.status === 401) onAuthenticationRequired?.();
-      overviewError = "History could not be loaded. Retry with Refresh analytics.";
+      const http = error instanceof RequestError ? error : null;
+      const reason = http ? `HTTP ${http.status}` : error instanceof HistoryTimeout ? error.message : "network or response error";
+      const retry = http ? [408, 429, 502, 503, 504].includes(http.status) : !(error instanceof SyntaxError);
+      overviewError = `History could not be loaded (${reason}). ${retry ? "Retrying automatically." : "Retry with Refresh analytics."}`;
+      if (http?.requestId) overviewError += ` Request ID: ${http.requestId}`;
+      if (retry) {
+        const delay = Math.min(60_000, 1000 * 2 ** Math.min(failures, 6));
+        overviewRetryTimer = window.setTimeout(() => {
+          if (!document.hidden && !overviewElement.hidden && navigator.onLine && currentRoute().kind === "overview" && overviewRange === key) {
+            void fetchOverview(true, failures + 1);
+          }
+        }, delay);
+      }
     } finally {
       if (overviewRequest === request) {
+        overviewRequest = null;
         overviewLoading = false;
         renderOverview();
         renderIcons();
@@ -552,7 +573,7 @@ export function createAnalyticsController({
       try {
         const value = await fetchJson<NodeAnalytics>(
           `/api/analytics/node/${encodeURIComponent(route.nodeId)}?range=${encodeURIComponent(period)}`,
-          { signal: request.signal, headers: requestHeaders },
+          { signal: request.signal, headers: requestHeaders, monitorDownload: true },
         );
         if (nodeRequest !== request || request.signal.aborted) return;
         nodeResponses.set(`${route.nodeId}:${period}`, value, requestedAt);
@@ -665,7 +686,7 @@ export function createAnalyticsController({
         <div>
           <span class="section-kicker">History</span>
           <h2>Usage and jobs</h2>
-          <p>${disabled ? "SQLite history is not enabled" : metaText(payload)}</p>
+          <p>${disabled ? "SQLite history is not enabled" : overviewError && !payload ? "History unavailable" : metaText(payload)}</p>
         </div>
         <div class="analytics-actions">
           ${rangeButtons(OVERVIEW_RANGES, overviewRange, "overview-range")}
@@ -678,9 +699,7 @@ export function createAnalyticsController({
       ${
         disabled
           ? disabledAnalytics("Enable DB_PATH to show historical usage without changing the realtime path.")
-          : overviewLoading && !payload
-            ? loadingPanel("loading historical usage")
-            : overviewBody(payload)
+          : payload ? overviewBody(payload) : overviewLoading ? loadingPanel("loading historical usage") : ""
       }
     `);
   }
@@ -1181,7 +1200,7 @@ export function createAnalyticsController({
   }
 
   return {
-    dispose: () => { nodeRequest?.abort(); overviewRequest?.abort(); nodeResponses.clear(); },
+    dispose: () => { window.clearTimeout(overviewRetryTimer); nodeRequest?.abort(); overviewRequest?.abort(); nodeResponses.clear(); },
     handleClick,
     handleChange,
     handleKeyDown,

@@ -113,7 +113,52 @@ fn get_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a 
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-async fn authenticate(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+// Trace just the history route so an interrupted fetch can be correlated without logging identity.
+struct OverviewTiming {
+    started: std::time::Instant,
+    id: String,
+    status: Option<StatusCode>,
+}
+
+impl Drop for OverviewTiming {
+    fn drop(&mut self) {
+        let status = self
+            .status
+            .map(|code| code.as_u16().to_string())
+            .unwrap_or_else(|| "canceled".to_owned());
+        eprintln!(
+            "Lab overview request={} status={} origin_ms={}",
+            self.id,
+            status,
+            self.started.elapsed().as_millis()
+        );
+    }
+}
+
+async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    if request.uri().path() != "/api/analytics/overview" {
+        return authenticated(app, request, next, None).await;
+    }
+    let mut timing = OverviewTiming {
+        started: std::time::Instant::now(),
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        status: None,
+    };
+    let mut response = authenticated(app, request, next, Some(timing.id.clone())).await;
+    timing.status = Some(response.status());
+    let metric = format!("origin;dur={}", timing.started.elapsed().as_millis());
+    response
+        .headers_mut()
+        .insert("server-timing", HeaderValue::from_str(&metric).unwrap());
+    response
+}
+
+async fn authenticated(
+    app: Arc<App>,
+    mut request: Request,
+    next: Next,
+    id: Option<String>,
+) -> Response {
     let lab = app.lab.as_ref().expect("Lab is enabled");
     let path = request.uri().path();
     if matches!(
@@ -122,7 +167,7 @@ async fn authenticate(State(app): State<Arc<App>>, mut request: Request, next: N
     ) {
         return next.run(request).await;
     }
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let Some(token) = get_header(request.headers(), "cf-access-jwt-assertion")
         .filter(|token| !token.is_empty())
         .map(str::to_owned)

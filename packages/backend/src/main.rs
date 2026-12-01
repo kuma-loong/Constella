@@ -236,7 +236,13 @@ async fn update_settings(
     Ok(settings_json(settings))
 }
 
+#[derive(Deserialize)]
+struct ClusterStreamOptions {
+    encoding: Option<String>,
+}
+
 async fn cluster_ws(
+    axum::extract::Query(options): axum::extract::Query<ClusterStreamOptions>,
     ws: WebSocketUpgrade,
     State(app): State<Arc<App>>,
     session: Option<Extension<lab::Session>>,
@@ -246,7 +252,12 @@ async fn cluster_ws(
         .on_upgrade(move |socket| {
             until_shutdown(
                 app.clone(),
-                publish_cluster(socket, app, session.map(|Extension(user)| user)),
+                publish_cluster(
+                    socket,
+                    app,
+                    session.map(|Extension(user)| user),
+                    options.encoding.as_deref() == Some("gzip"),
+                ),
             )
         })
 }
@@ -275,7 +286,25 @@ async fn session_close(session: Option<lab::Session>, app: Arc<App>) -> u16 {
     }
 }
 
-async fn publish_cluster(mut socket: WebSocket, app: Arc<App>, session: Option<lab::Session>) {
+async fn send_snapshot(
+    socket: &mut WebSocket,
+    payload: cluster::ClusterPayload,
+    gzip: bool,
+) -> bool {
+    let frame = if gzip {
+        Message::Binary(payload.gzip())
+    } else {
+        Message::Text(payload.text)
+    };
+    send_frame(socket, frame).await
+}
+
+async fn publish_cluster(
+    mut socket: WebSocket,
+    app: Arc<App>,
+    session: Option<lab::Session>,
+    gzip: bool,
+) {
     const HEARTBEAT: Duration = Duration::from_secs(5);
     let session_end = session_close(session, app.clone());
     tokio::pin!(session_end);
@@ -283,10 +312,11 @@ async fn publish_cluster(mut socket: WebSocket, app: Arc<App>, session: Option<l
     let mut settings = settings_rx.borrow_and_update().effective();
     let period = Duration::from_secs_f64(settings.refresh_interval);
     let initial = app.cluster.snapshot(settings);
-    if !send_text(&mut socket, initial.text).await {
+    let initial_seq = initial.seq;
+    if !send_snapshot(&mut socket, initial, gzip).await {
         return;
     }
-    let mut last_sent = (initial.seq, settings, Instant::now());
+    let mut last_sent = (initial_seq, settings, Instant::now());
     let mut ticks = cluster_ticks(last_sent.2 + period, period);
     loop {
         tokio::select! {
@@ -302,7 +332,7 @@ async fn publish_cluster(mut socket: WebSocket, app: Arc<App>, session: Option<l
                 }
                 let payload = app.cluster.snapshot(settings);
                 last_sent = (payload.seq, settings, Instant::now());
-                if !send_text(&mut socket, payload.text).await {
+                if !send_snapshot(&mut socket, payload, gzip).await {
                     return;
                 }
             }
@@ -498,8 +528,12 @@ async fn send(socket: &mut WebSocket, text: String) -> bool {
 }
 
 async fn send_text(socket: &mut WebSocket, text: axum::extract::ws::Utf8Bytes) -> bool {
+    send_frame(socket, Message::Text(text)).await
+}
+
+async fn send_frame(socket: &mut WebSocket, frame: Message) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(text))).await,
+        tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
         Ok(Ok(()))
     )
 }

@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+// SQLite otherwise prefers the unique session_id index and fetches the wide table row for each match.
 pub const USAGE_SQL: &str =
     "SELECT s.session_id, s.node_id, s.pid, s.ppid, s.process_start_time, s.parent_start_time,
     s.user, s.task_name, s.first_seen_at, s.last_seen_at, s.status,
     u.gpu_uuid, u.first_seen_at, u.last_seen_at, u.avg_memory_mb,
     g.name, g.gpu_index, g.device_type, g.card_id, s.user_uid
     FROM process_gpu_usages u
-    JOIN process_sessions s ON s.session_id = u.session_id
+    JOIN process_sessions s INDEXED BY idx_session_history_lookup ON s.session_id = u.session_id
     LEFT JOIN gpus g ON g.gpu_id = u.node_id || ':' || u.gpu_uuid
     WHERE u.last_seen_at >= ? AND u.first_seen_at <= ?";
 

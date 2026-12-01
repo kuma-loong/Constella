@@ -33,7 +33,7 @@ try {
       if (new URL(route.request().url()).origin !== base) {errors.push('Blocked external request'); await route.abort();}
       else await route.fallback();
     });
-    await context.routeWebSocket('**/ws/cluster', ws => { ws.send(JSON.stringify(snapshot)); });
+    await context.routeWebSocket('**/ws/cluster*', ws => { ws.send(JSON.stringify(snapshot)); });
     for (const c of cases) {
       const page = await context.newPage();
       page.on('pageerror', error => errors.push(error.message));

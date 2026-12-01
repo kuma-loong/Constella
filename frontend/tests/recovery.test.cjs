@@ -179,7 +179,7 @@ test('overview errors remain retryable without claiming history is disabled', as
   const c = env.load('analytics').createAnalyticsController({ overviewElement: overview, nodeElement: element(), jobElement: element(), currentRoute: () => ({ kind: 'overview' }), renderIcons: () => {} });
   await c.fetchOverview();
   assert.match(overview.innerHTML, /History could not be loaded/);
-  assert.doesNotMatch(overview.innerHTML, /SQLite history is not enabled/);
+  assert.doesNotMatch(overview.innerHTML, /SQLite history is not enabled|no user history|0 signals|waiting for SQLite/);
   failing = false;
   await c.fetchOverview();
   assert.doesNotMatch(overview.innerHTML, /History could not be loaded/);
@@ -429,4 +429,39 @@ test('node response cache does not extend old data and bounds retained responses
   assert.equal(cache.get('a'), value);
   now += 60_000;
   assert.equal(cache.get('a'), null);
+});
+
+test('overview retries a transient failure, and simultaneous refreshes share the active request', async () => {
+  let attempts = 0, finish;
+  const env = environment({fetch: async () => {
+    attempts++;
+    if (attempts === 1) return {ok: false, status: 503, json: async () => ({detail: 'analytics_busy'})};
+    return new Promise(resolve => { finish = resolve; });
+  }});
+  const overview = element();
+  const c = env.load('analytics').createAnalyticsController({overviewElement: overview, nodeElement: element(), jobElement: element(), currentRoute: () => ({kind: 'overview'}), renderIcons: () => {}});
+  await c.fetchOverview();
+  assert.match(overview.innerHTML, /HTTP 503.*Retrying automatically/);
+  [...env.timers.values()].find(t => t.ms === 1000).fn();
+  await c.fetchOverview(true);
+  assert.equal(attempts, 2);
+  finish(response({enabled: true, generated_at: Date.now()/1000}));
+  await tick();
+  assert.doesNotMatch(overview.innerHTML, /History could not be loaded/);
+  assert.match(overview.innerHTML, /User GPU hours/);
+  c.dispose();
+});
+
+test('compressed snapshots decode as JSON and a retired socket cannot deliver late data', async () => {
+  const env = environment({Blob, Response, DecompressionStream});
+  const messages = [];
+  const live = env.load('live-connection').connectLive({message: value => messages.push(value), state: () => {}, recover: () => {}, interval: () => 1});
+  const frame = new Blob([require('node:zlib').gzipSync('{"seq":42}')]);
+  env.sockets[0].emit('message', {data: frame});
+  for (let i=0; !messages.length && i<100; i++) await new Promise(r => setTimeout(r, 2));
+  assert.deepEqual(messages, ['{"seq":42}']);
+  env.sockets[0].emit('message', {data: frame});
+  live.dispose();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(messages.length, 1);
 });

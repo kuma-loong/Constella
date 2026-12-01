@@ -2,8 +2,9 @@ use axum::{body::Bytes, extract::ws::Utf8Bytes};
 use constella_protocol::{Gpu, Sample, Settings, unix_time};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const HISTORY_SIZE: usize = 120;
@@ -346,6 +347,20 @@ pub struct ClusterPayload {
     pub seq: u64,
     pub json: Bytes,
     pub text: Utf8Bytes,
+    compressed: Arc<OnceLock<Bytes>>,
+}
+
+impl ClusterPayload {
+    pub fn gzip(&self) -> Bytes {
+        self.compressed
+            .get_or_init(|| {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(&self.json).expect("in-memory gzip write");
+                Bytes::from(encoder.finish().expect("in-memory gzip finish"))
+            })
+            .clone()
+    }
 }
 
 struct CachedSnapshot {
@@ -553,7 +568,12 @@ impl Cluster {
         .expect("cluster response is serializable");
         let json = Bytes::from(json);
         let text = Utf8Bytes::try_from(json.clone()).expect("serialized JSON is UTF-8");
-        let payload = ClusterPayload { seq, json, text };
+        let payload = ClusterPayload {
+            seq,
+            json,
+            text,
+            compressed: Arc::default(),
+        };
         *cache = Some(CachedSnapshot {
             seq,
             settings,

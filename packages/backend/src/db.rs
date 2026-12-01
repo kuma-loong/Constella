@@ -145,6 +145,7 @@ fn initialize(path: &std::path::Path) -> Result<Connection, crate::Error> {
         let tx = conn.transaction()?;
         tx.execute_batch(include_str!("sql/schema.sql"))?;
         initialize_legacy_columns(&tx)?;
+        tx.execute_batch(include_str!("sql/usage_indexes.sql"))?;
         gpm_rollup::initialize(&tx)?;
         archive::initialize(&tx)?;
         tx.commit()?;
@@ -431,6 +432,25 @@ fn write_sample(
 mod tests {
     use super::*;
     use constella_protocol::{Gpu, Process};
+
+    #[test]
+    fn history_reads_allocations_and_sessions_through_covering_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("sql/schema.sql")).unwrap();
+        conn.execute_batch(include_str!("sql/usage_indexes.sql"))
+            .unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", crate::lab::ownership::USAGE_SQL);
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan = stmt
+            .query_map(params![0.0, 10.0], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+            .join("\n");
+        for index in ["idx_usage_history_window", "idx_session_history_lookup"] {
+            assert!(plan.contains(&format!("COVERING INDEX {index}")), "{plan}");
+        }
+    }
 
     #[test]
     fn keeps_existing_bucket_and_process_ids_and_skips_replayed_samples() {

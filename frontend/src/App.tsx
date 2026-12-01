@@ -200,8 +200,15 @@ export default function App({ extension }: { extension?: AppExtension }) {
     });
     liveRef.current = connection;
     void fetchSettings();
-    void fetchSnapshot().catch(() => {});
-    return () => { connection.dispose(); snapshotRequest.current?.abort(); };
+    // The socket sends a complete snapshot on connect. Use HTTP if that handshake is slow.
+    const fallback = window.setTimeout(() => {
+      if (!latestSnapshotRef.current && !snapshotRequest.current) void fetchSnapshot().catch(() => {});
+    }, 2000);
+    return () => {
+      window.clearTimeout(fallback);
+      connection.dispose();
+      snapshotRequest.current?.abort();
+    };
   }, []);
 
   async function fetchSnapshot(manual = false): Promise<boolean> {
