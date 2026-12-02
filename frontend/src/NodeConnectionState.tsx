@@ -1,3 +1,4 @@
+import { Icon } from "./icons";
 import { fmtDuration, formatTime } from "./format";
 import type { NodeSnapshot } from "./types";
 
@@ -29,7 +30,7 @@ export function NodeConnectionNotice({ node, now }: { node: NodeSnapshot | null;
   return (
     <aside class={`node-connection-notice is-${node.status}`} role="status" aria-label="Node connection status">
       <div class="node-connection-state">
-        <i data-lucide="alert-triangle" aria-hidden="true" />
+        <Icon name="alert-triangle" />
         <strong>{offline ? "OFFLINE" : "DELAYED"}</strong>
       </div>
       <div class="node-connection-copy">

@@ -1,3 +1,4 @@
+import { Icon } from "./icons";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import type { Route } from "./analytics";
@@ -742,9 +743,7 @@ function sameProcess(left: ProcessDetail, right: ProcessDetail) {
   );
 }
 
-export function Icon({ name }: { name: string }) {
-  return <i data-lucide={name} />;
-}
+export { Icon } from "./icons";
 
 function headerLine(snapshot: ClusterSnapshot | null, route: Route, selectedNode: NodeSnapshot | null) {
   if (!snapshot) {
