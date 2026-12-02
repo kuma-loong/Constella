@@ -9,12 +9,14 @@ agent sample -> manager memory state -> UI / WebSocket
              -> optional bounded DB queue -> rollups / task sessions
 ```
 
-Raw 1s GPU metric samples are not written to SQLite in the normal path. The writer keeps only the open 20s rollup buckets in memory, then flushes closed buckets to `gpu_metric_rollups`.
+Raw 1s GPU metric samples are not written to SQLite in the normal path. The Rust writer updates the open 20s buckets in `gpu_metric_rollups` inside the same transaction as the device and process records.
 
 Supported NVIDIA agents can additionally write profile-specific GPM summaries to
 `nvidia_gpm_rollups` in the same database. This table is independent from base GPU
 rollups and is never used for Ascend or unknown performance profiles. Disable only
 this path with `CONSTELLA_NVIDIA_GPM_ROLLUP=off`.
+
+The Rust Manager storage layout, measured cold-read results, and forward and reverse conversion procedures are documented in [HISTORY_STORAGE.md](HISTORY_STORAGE.md).
 
 ## Enable
 
