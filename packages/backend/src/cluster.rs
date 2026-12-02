@@ -371,6 +371,24 @@ struct CachedSnapshot {
 }
 
 impl Cluster {
+    /// Only the capabilities the browser needs to select a high-resolution query.
+    pub fn performance_nodes(&self) -> serde_json::Value {
+        let nodes: Vec<_> = self
+            .nodes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, node)| (id.clone(), node.sample.clone()))
+            .collect();
+        let devices:Vec<_> = nodes.into_iter().map(|(id,sample)|{
+            let profiles:std::collections::BTreeSet<_>=sample.gpus.iter().filter_map(|g|g.performance.as_ref().map(|p|&p.profile)).collect();
+            let gpus:Vec<_>=sample.gpus.iter().map(|g|serde_json::json!({"index":g.index,"uuid":g.uuid,
+                "performance":g.performance.as_ref().map(|p| serde_json::json!({"supported_metrics":p.supported_metrics}))})).collect();
+            serde_json::json!({"node_id":id,"performance_profiles":profiles,"gpus":gpus})
+        }).collect();
+        serde_json::Value::Array(devices)
+    }
+
     pub fn connect(
         &self,
         node_id: String,

@@ -3,7 +3,7 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { fmtMiBPerSecond, fmtPct } from "./format";
 import { fetchJson } from "./requests";
-import { GuideDrawer } from "./guides/GuideDrawer";
+import { lazy, Suspense } from "preact/compat";
 import type { GuideLocale } from "./guides/types";
 import {
   PERFORMANCE_GROUPS,
@@ -13,6 +13,8 @@ import {
   type PerformanceMetricId,
 } from "./performance-metrics";
 import type { ClusterSnapshot, NodeSnapshot } from "./types";
+
+const GuideDrawer = lazy(() => import("./guides/GuideDrawer").then(({ GuideDrawer }) => ({ default: GuideDrawer })));
 
 const PROFILE = "nvidia.gpm.v1";
 const COLORS = [
@@ -64,7 +66,11 @@ type PerformancePayload = {
 
 type Selection = { from: number; to: number };
 
-export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapshot | null; visible: boolean }) {
+export type PerformanceNode = Pick<NodeSnapshot, "node_id" | "performance_profiles"> & {
+  gpus: { index: number; uuid: string; performance?: { supported_metrics?: string[]; metrics?: Record<string, number> } | null }[];
+};
+
+export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot: ClusterSnapshot | null; initialNodes?: PerformanceNode[]; visible: boolean }) {
   const initial = useMemo(() => new URLSearchParams(window.location.search), []);
   const [nodeId, setNodeId] = useState(initial.get("node") || "");
   const [gpuUuids, setGpuUuids] = useState<Set<string>>(() => {
@@ -86,9 +92,10 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
   const requestRef = useRef(0);
   const guideTriggerRef = useRef<HTMLElement | null>(null);
 
-  const nodes = snapshot?.nodes || [];
+  const nodes = snapshot?.nodes ?? initialNodes ?? [];
   const selectedNode = nodes.find((node) => node.node_id === nodeId) || null;
   const selectedNodeId = selectedNode?.node_id || "";
+  const gpuQuery = Array.from(gpuUuids).filter(uuid => selectedNode?.gpus.some(gpu => gpu.uuid === uuid)).join(",");
   const selectedNodeCapable = Boolean(selectedNode?.performance_profiles?.includes(PROFILE));
   const visibleGroups = useMemo(() => {
     const discovered = new Set<string>();
@@ -218,7 +225,7 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
   }, [guideOpen, visible]);
 
   const fetchPerformance = useCallback(async (signal?: AbortSignal) => {
-    if (!visible || !selectedNodeId || !selectedNodeCapable || !gpuUuids.size || !metricQuery) {
+    if (!visible || !selectedNodeId || !selectedNodeCapable || !gpuQuery || !metricQuery) {
       setPayload(null);
       return;
     }
@@ -226,7 +233,7 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
     const until = Date.now() / 1000;
     const params = new URLSearchParams({
       node_id: selectedNodeId,
-      gpu_uuid: Array.from(gpuUuids).join(","),
+      gpu_uuid: gpuQuery,
       metrics: metricQuery,
       since: String(until - rangeSeconds),
       until: String(until),
@@ -250,7 +257,7 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
         setLoading(false);
       }
     }
-  }, [gpuUuids, metricQuery, rangeSeconds, selectedNodeCapable, selectedNodeId, visible]);
+  }, [gpuQuery, metricQuery, rangeSeconds, selectedNodeCapable, selectedNodeId, visible]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -269,14 +276,14 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
   }, [fetchPerformance, live, liveRefreshMs, refreshKey, visible]);
 
   useEffect(() => {
-    if (!selection || !selectedNode || !gpuUuids.size || !metricQuery) {
+    if (!visible || !selection || !selectedNode || !gpuQuery || !metricQuery) {
       setSelectionPayload(null);
       return;
     }
     const controller = new AbortController();
     const params = new URLSearchParams({
       node_id: selectedNode.node_id,
-      gpu_uuid: Array.from(gpuUuids).join(","),
+      gpu_uuid: gpuQuery,
       metrics: metricQuery,
       since: String(selection.from),
       until: String(selection.to),
@@ -286,7 +293,7 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
       .then(setSelectionPayload)
       .catch(() => undefined);
     return () => controller.abort();
-  }, [gpuUuids, metricQuery, selectedNode?.node_id, selection]);
+  }, [visible, gpuQuery, metricQuery, selectedNode?.node_id, selection]);
 
   const selectRange = useCallback((next: Selection) => {
     setSelection(next);
@@ -473,13 +480,13 @@ export function PerformancePage({ snapshot, visible }: { snapshot: ClusterSnapsh
         </div>
       )}
       {guideOpen ? (
-        <GuideDrawer
+        <Suspense fallback={<p role="status">Loading guide…</p>}><GuideDrawer
           locale={guideLocale}
           activeMetricId={guideMetricId}
           onLocaleChange={changeGuideLocale}
           onMetricSelect={selectGuideMetric}
           onClose={closeGuide}
-        />
+        /></Suspense>
       ) : null}
     </section>
   );
@@ -855,10 +862,24 @@ function performanceYAxisSize(definition: MetricDefinition) {
 }
 
 async function requestPerformance(params: URLSearchParams, signal?: AbortSignal) {
-  return fetchJson<PerformancePayload>(`/api/highres/performance?${params.toString()}`, { signal });
+  if (!params.has("summary_only")) params.set("view", "chart");
+  type WireMetric = MetricPayload | { summary: MetricSummary; values: (number | null)[] };
+  type WireSeries = Omit<PerformanceSeries, "metrics"> & { times?: number[]; metrics: Record<string, WireMetric> };
+  const payload = await fetchJson<Omit<PerformancePayload, "series"> & { series: WireSeries[] }>(
+    `/api/highres/performance?${params}`, { signal },
+  );
+  const series = (payload.series ?? []).map(({ times, metrics, ...gpu }): PerformanceSeries => ({
+    ...gpu,
+    metrics: Object.fromEntries(Object.entries(metrics).map(([key, metric]) => {
+      if ("points" in metric) return [key, metric];
+      if (!times || times.length !== metric.values.length) throw new Error("Invalid performance time axis");
+      return [key, { summary: metric.summary, points: times.map((t, i) => [t, metric.values[i]]) }];
+    })),
+  }));
+  return { ...payload, series };
 }
 
-function profileLabel(node: NodeSnapshot) {
+function profileLabel(node: PerformanceNode) {
   const profiles = node.performance_profiles || [];
   if (profiles.includes(PROFILE)) {
     return "NVIDIA GPM";

@@ -279,6 +279,7 @@ fn performance_curve(
             })
             .min_by(f64::total_cmp);
         let mut curve = cache.query(highres::PerformanceQuery {
+            view: None,
             node_id: job.node_id.clone(),
             gpu_uuid: Some(
                 job.gpus

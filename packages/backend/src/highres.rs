@@ -1,10 +1,15 @@
 use crate::{App, Error};
-use axum::Json;
 use axum::extract::{Query, State};
+use axum::{
+    Json,
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
+};
 use constella_protocol::{Gpu, NVIDIA_GPM_METRICS, NVIDIA_GPM_PROFILE, Sample, unix_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
@@ -313,11 +318,16 @@ impl Highres {
             rings
         };
         let series: Vec<_> = rings.into_iter().map(|(index, uuid, name, status, supported, frames)| {
+            // The full-resolution metrics share the frame clock. Downsampled metrics
+            // have independent extrema and therefore keep their own timestamps.
+            let shared = request.view.as_deref()==Some("chart") && !request.summary_only && frames.len()<=max_points;
             let values: BTreeMap<_, _> = metrics.iter().filter(|(index, _)| supported & (1 << index) != 0)
-                .map(|(index, name)| (*name, summarize(&frames, *index, max_points, request.summary_only)))
+                .map(|(index, name)| (*name, summarize(&frames, *index, max_points, request.summary_only,shared)))
                 .collect();
-            json!({"node_id": request.node_id, "gpu_uuid": uuid, "gpu_index": index, "name": name,
-                "status": status, "metrics": values})
+            let mut device=json!({"node_id": request.node_id, "gpu_uuid": uuid, "gpu_index": index, "name": name,
+                "status": status, "metrics": values});
+            if shared { device["times"]=json!(frames.iter().map(|f|f.at).collect::<Vec<_>>()); }
+            device
         }).collect();
         let names: Vec<_> = metrics.into_iter().map(|(_, name)| name).collect();
         json!({"enabled": self.enabled, "profile": NVIDIA_GPM_PROFILE, "since": since,
@@ -356,6 +366,7 @@ pub fn select_metrics(request: Option<&str>) -> Vec<(usize, &'static str)> {
 
 #[derive(Deserialize)]
 pub struct PerformanceQuery {
+    pub view: Option<String>,
     pub node_id: String,
     pub gpu_uuid: Option<String>,
     pub metrics: Option<String>,
@@ -377,7 +388,13 @@ struct Summary {
     coverage: f64,
 }
 
-fn summarize(frames: &[Frame], index: usize, limit: usize, summary_only: bool) -> Value {
+fn summarize(
+    frames: &[Frame],
+    index: usize,
+    limit: usize,
+    summary_only: bool,
+    shared_axis: bool,
+) -> Value {
     let mut values: Vec<_> = frames
         .iter()
         .filter_map(|frame| frame.value(index))
@@ -402,6 +419,9 @@ fn summarize(frames: &[Frame], index: usize, limit: usize, summary_only: bool) -
         summary.max = Some(round(f64::from(values[count - 1])));
         summary.p95 = Some(round(f64::from(values[(count * 95).div_ceil(100) - 1])));
         summary.coverage = (count as f64 * 10000.0 / frames.len() as f64).round() / 100.0;
+    }
+    if shared_axis {
+        return json!({"summary":summary,"values":frames.iter().map(|frame|frame.value(index)).collect::<Vec<_>>()});
     }
     let indices = if summary_only {
         Vec::new()
@@ -456,7 +476,8 @@ pub async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 pub async fn performance(
     State(app): State<Arc<App>>,
     Query(request): Query<PerformanceQuery>,
-) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    headers: HeaderMap,
+) -> Result<Response, (axum::http::StatusCode, Json<Value>)> {
     if request
         .since
         .into_iter()
@@ -468,16 +489,17 @@ pub async fn performance(
             Json(json!({"detail": "invalid time range"})),
         ));
     }
+    let gzip = crate::accepts_gzip(&headers);
     let task = async move {
         let permit = app.highres.readers.clone().try_acquire_owned()?;
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            app.highres.query(request)
+            performance_response(&app.highres.query(request), gzip)
         })
         .await?;
-        Ok::<_, Error>(result)
+        result
     };
-    task.await.map(Json).map_err(|error| {
+    task.await.map_err(|error| {
         eprintln!("HighRes performance query: {error}");
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -486,9 +508,61 @@ pub async fn performance(
     })
 }
 
+fn performance_response(payload: &Value, accepts_gzip: bool) -> Result<Response, Error> {
+    let raw = serde_json::to_vec(payload)?;
+    let gzip = accepts_gzip && raw.len() >= 1024;
+    let bytes = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&raw)?;
+        encoder.finish()?
+    } else {
+        raw
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::VARY, "Accept-Encoding"),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        bytes,
+    )
+        .into_response();
+    if gzip {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse()?);
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_time_axis_and_gzip_preserve_sparse_metric_values() {
+        let frames: Vec<_> = (0..160)
+            .map(|i| Frame {
+                at: i as f64 + 0.25,
+                metrics: [i as f32; METRICS],
+                valid: if i % 5 == 0 { 0 } else { 1 },
+            })
+            .collect();
+        let old = summarize(&frames, 0, 1000, false, false);
+        let new = summarize(&frames, 0, 1000, false, true);
+        assert_eq!(old["summary"], new["summary"]);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(old["points"][i], json!([frame.at, new["values"][i]]));
+        }
+        let response = performance_response(&old, true).unwrap();
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        let wire = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let decoded: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(wire.as_ref())).unwrap();
+        assert_eq!(decoded, old);
+    }
 
     #[test]
     fn compact_curve_keeps_peaks_and_gaps() {
