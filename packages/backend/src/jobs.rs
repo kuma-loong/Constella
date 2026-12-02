@@ -141,7 +141,11 @@ pub fn key(
     format!("{node}:{user}:{at}:{pid}")
 }
 
-fn query(conn: &Connection, filters: &Filters, owner: Option<i64>) -> rusqlite::Result<Vec<Job>> {
+fn query(
+    conn: &Connection,
+    filters: &Filters,
+    owner: Option<(i64, &str)>,
+) -> rusqlite::Result<Vec<Job>> {
     let earliest = unix_time()
         - filters
             .recent_seconds
@@ -166,34 +170,103 @@ fn query(conn: &Connection, filters: &Filters, owner: Option<i64>) -> rusqlite::
         });
         values.push(SqlValue::Text(user.clone()));
     }
-    if let Some(owner) = owner {
+    if let Some((pid, _)) = owner {
         clauses.push("(s.pid = ? OR s.ppid = ?)");
-        values.extend([SqlValue::Integer(owner), SqlValue::Integer(owner)]);
+        values.extend([SqlValue::Integer(pid), SqlValue::Integer(pid)]);
     }
 
-    let mut stmt = conn.prepare(&format!(
-        "
-        SELECT s.session_id, s.pid, s.ppid, s.task_name, s.process_name, s.exe, s.cmdline_text,
+    let tx = conn.unchecked_transaction()?;
+    let mut candidates: HashMap<String, (f64, Vec<i64>)> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT s.rowid, s.last_seen_at, s.node_id, s.user, s.pid, s.ppid,
+             s.first_seen_at, s.process_start_time, s.parent_start_time
+             FROM process_sessions s INDEXED BY idx_job_candidates WHERE {}",
+            clauses.join(" AND ")
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            let node: String = row.get(2)?;
+            let user: Option<String> = row.get(3)?;
+            let user = user
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let job_key = key(
+                &node,
+                user,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            );
+            if owner.is_some_and(|(_, requested)| job_key != requested) {
+                continue;
+            }
+            let last: f64 = row.get(1)?;
+            let entry = candidates
+                .entry(job_key)
+                .or_insert_with(|| (last, Vec::new()));
+            entry.0 = entry.0.max(last);
+            entry.1.push(row.get(0)?);
+        }
+    }
+    let mut candidates: Vec<_> = candidates.into_values().collect();
+    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let needle = filters
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let limit = filters.limit.unwrap_or(100).clamp(1, 500);
+    let mut jobs: Vec<Job> = Vec::new();
+    for batch in candidates.chunks(limit.clamp(32, 256)) {
+        // A session without a GPU allocation can only inflate this upper bound.
+        // Visit ties so the final job-key ordering is preserved.
+        if jobs.len() == limit && jobs[limit - 1].last_seen_at > batch[0].0 {
+            break;
+        }
+        let ids: Vec<_> = batch
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        jobs.extend(
+            job_details(&tx, &ids)?
+                .into_iter()
+                .filter(|job| matches(job, filters, &needle)),
+        );
+        jobs.sort_by(|a, b| {
+            b.last_seen_at
+                .total_cmp(&a.last_seen_at)
+                .then_with(|| a.job_key.cmp(&b.job_key))
+        });
+        jobs.truncate(limit);
+    }
+    tx.commit()?;
+    Ok(jobs)
+}
+
+fn job_details(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Job>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.session_id, s.pid, s.ppid, s.task_name, s.process_name, s.exe, s.cmdline_text,
             s.first_seen_at, s.last_seen_at, s.status, s.node_id, s.user, s.process_start_time,
             s.parent_start_time, u.gpu_uuid, g.gpu_index, g.name, g.memory_total_mb
-        FROM process_sessions s
-        JOIN process_gpu_usages u ON u.session_id = s.session_id
-        LEFT JOIN gpus g ON g.node_id = u.node_id AND g.uuid = u.gpu_uuid
-        WHERE {} ORDER BY s.last_seen_at DESC",
-        clauses.join(" AND ")
-    ))?;
-    let mut rows = stmt.query(params_from_iter(values))?;
-    let mut groups: HashMap<String, Group> = HashMap::new();
+         FROM json_each(?) ids
+         CROSS JOIN process_sessions s ON s.rowid = ids.value
+         CROSS JOIN process_gpu_usages u ON u.session_id = s.session_id
+         LEFT JOIN gpus g ON g.node_id = u.node_id AND g.uuid = u.gpu_uuid
+         ORDER BY s.last_seen_at DESC, u.last_seen_at, u.first_seen_at, s.session_id, u.gpu_uuid",
+    )?;
+    let ids = serde_json::to_string(ids).expect("SQLite rowids serialize as integers");
+    let mut rows = stmt.query([ids])?;
+    let mut groups = HashMap::new();
     while let Some(row) = rows.next()? {
         add_row(&mut groups, row)?;
     }
-    let mut jobs: Vec<_> = groups.into_values().map(Group::finalize).collect();
-    jobs.sort_by(|a, b| {
-        b.last_seen_at
-            .total_cmp(&a.last_seen_at)
-            .then_with(|| a.job_key.cmp(&b.job_key))
-    });
-    Ok(jobs)
+    Ok(groups.into_values().map(Group::finalize).collect())
 }
 
 fn add_row(groups: &mut HashMap<String, Group>, row: &Row<'_>) -> rusqlite::Result<()> {
@@ -288,17 +361,8 @@ pub async fn search(State(app): State<Arc<App>>, Query(request): Query<Filters>)
     }
     let items = db
         .read(move |conn| {
-            let needle = request
-                .q
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase();
-            let jobs = query(conn, &request, None)?;
-            Ok(jobs
+            Ok(query(conn, &request, None)?
                 .into_iter()
-                .filter(|job| matches(job, &request, &needle))
-                .take(request.limit.unwrap_or(100).clamp(1, 500))
                 .map(|job| json!(job))
                 .collect::<Vec<_>>())
         })
@@ -326,7 +390,7 @@ pub fn lookup(conn: &Connection, job_key: &str) -> rusqlite::Result<Option<Job>>
         recent_seconds: Some(LOOKBACK),
         ..Filters::default()
     };
-    Ok(query(conn, &filters, Some(owner))?
+    Ok(query(conn, &filters, Some((owner, job_key)))?
         .into_iter()
         .find(|job| job.job_key == job_key))
 }
@@ -356,4 +420,51 @@ pub fn read_error(error: crate::Error) -> (StatusCode, Json<Value>) {
         StatusCode::INTERNAL_SERVER_ERROR
     };
     (status, Json(json!({"detail": "Jobs query unavailable"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_matching_session_and_ungrouped_gpu_rows_preserve_job_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("sql/schema.sql")).unwrap();
+        conn.execute_batch(include_str!("sql/usage_indexes.sql"))
+            .unwrap();
+        let now = unix_time();
+        let add = |id: i64, parent: Option<i64>, at: f64, last: f64, task: &str, gpu: bool| {
+            conn.execute(
+                "INSERT INTO process_sessions(session_id,node_id,pid,ppid,process_start_time,parent_start_time,
+                 user,task_name,process_name,first_seen_at,last_seen_at,duration_seconds,status,sample_count)
+                 VALUES (?1,'n',?2,?3,?4,?5,'u',?6,'p',?4,?7,0,'ended',1)",
+                rusqlite::params![id.to_string(), id, parent, at, parent.map(|_| now-2000.0), task, last],
+            ).unwrap();
+            if gpu {
+                conn.execute(
+                    "INSERT INTO process_gpu_usages VALUES (?1,'n','g',?2,?3,0,0,0,1)",
+                    rusqlite::params![id.to_string(), at, last],
+                )
+                .unwrap();
+            }
+        };
+        // The newest candidates have no GPU allocations.
+        for pid in 100..140 {
+            add(pid, None, now - 100.0, now, "cpu", false);
+        }
+        add(1, None, now - 2000.0, now - 500.0, "match", true);
+        add(2, Some(1), now - 1800.0, now - 300.0, "child", true);
+        add(3, None, now - 1800.0, now - 100.0, "other", true);
+        let filters = Filters {
+            q: Some("match".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let found = query(&conn, &filters, None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_count, 2);
+        assert_eq!(found[0].last_seen_at, now - 300.0);
+        let detail = lookup(&conn, &found[0].job_key).unwrap().unwrap();
+        assert_eq!(json!(detail), json!(found[0]));
+    }
 }
