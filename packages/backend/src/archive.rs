@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 const DAY: f64 = 86_400.0;
 const LEVELS: [(i64, f64); 3] = [(20, 7.0 * DAY), (120, 60.0 * DAY), (3600, 365.0 * DAY)];
+const PRUNE_BATCH: usize = 512;
 const BASIC_STEMS: [&str; 4] = [
     "gpu_utilization",
     "memory_used_mb",
@@ -126,14 +127,16 @@ impl Edition {
         now: f64,
         middle: f64,
         hour: f64,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let sql = format!(
-            "DELETE FROM {} WHERE rowid IN (
-            SELECT rowid FROM {} WHERE bucket_seconds = ? AND bucket_start < ? LIMIT 20000
+            "DELETE FROM {} WHERE (bucket_seconds, node_id, bucket_start, gpu_uuid) IN (
+            SELECT bucket_seconds, node_id, bucket_start, gpu_uuid FROM {}
+            WHERE bucket_seconds = ? AND bucket_start < ? LIMIT {PRUNE_BATCH}
         )",
             self.name, self.name
         );
         let mut stmt = tx.prepare_cached(&sql)?;
+        let mut backlog = false;
         for ((bucket, retention), ready) in LEVELS.into_iter().zip([middle, hour, f64::INFINITY]) {
             // Only delete source samples whose complete destination buckets can be rebuilt.
             let cutoff = if bucket == 3600 {
@@ -142,9 +145,9 @@ impl Edition {
                 let target = if bucket == 20 { 120 } else { 3600 };
                 boundary(now - retention, target).min(ready)
             };
-            stmt.execute(params![bucket, cutoff])?;
+            backlog |= stmt.execute(params![bucket, cutoff])? == PRUNE_BATCH;
         }
-        Ok(())
+        Ok(backlog)
     }
 }
 
@@ -185,6 +188,7 @@ impl Archive {
     pub fn maintain(&mut self, conn: &mut Connection, now: f64) -> rusqlite::Result<bool> {
         let tx = conn.transaction()?;
         let mut lagging = false;
+        let mut prune_backlog = false;
         let prune = now >= self.next_prune;
         let close = now >= self.next_close;
         for edition in [&self.basic, &self.gpm] {
@@ -192,14 +196,16 @@ impl Archive {
             let hour = edition.advance(&tx, 1, now, middle)?;
             lagging |= middle < boundary(now - 120.0, 120) || hour < boundary(now - 3600.0, 3600);
             if prune {
-                edition.prune(&tx, now, middle, hour)?;
+                prune_backlog |= edition.prune(&tx, now, middle, hour)?;
             }
         }
         if prune {
-            tx.execute(
-                "DELETE FROM raw_snapshots WHERE sampled_at < ?",
-                [now - DAY / 2.0],
-            )?;
+            prune_backlog |= tx.execute(
+                "DELETE FROM raw_snapshots WHERE rowid IN (
+                    SELECT rowid FROM raw_snapshots WHERE sampled_at < ? LIMIT ?
+                 )",
+                params![now - DAY / 2.0, PRUNE_BATCH],
+            )? == PRUNE_BATCH;
         }
         if close {
             tx.execute("UPDATE process_sessions SET status = 'ended', duration_seconds = last_seen_at - first_seen_at
@@ -207,12 +213,12 @@ impl Archive {
         }
         tx.commit()?;
         if prune {
-            self.next_prune = now + 600.0;
+            self.next_prune = now + if prune_backlog { 2.0 } else { 600.0 };
         }
         if close {
             self.next_close = now + 1800.0;
         }
-        Ok(lagging)
+        Ok(lagging || prune_backlog)
     }
 }
 
@@ -316,6 +322,29 @@ mod tests {
             [], |row| Ok((row.get(0)?,row.get(1)?)),
         ).unwrap();
         assert_eq!(row, (19.0, 5));
+    }
+
+    #[test]
+    fn bounds_pruning_and_reschedules_until_caught_up() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema(&mut conn);
+        let now = 1000.0 * DAY;
+        let mut archive = Archive::new();
+        for i in 0..PRUNE_BATCH + 1 {
+            basic(&conn, i as f64 * 3600.0, 3600, 2.0, 1);
+            conn.execute("INSERT INTO raw_snapshots VALUES (?, 'node', '{}')", [i])
+                .unwrap();
+        }
+        let count = |conn: &Connection| {
+            conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM gpu_metric_rollups), (SELECT COUNT(*) FROM raw_snapshots)",
+            [], |row| Ok((row.get::<_,usize>(0)?,row.get::<_,usize>(1)?))
+        ).unwrap()
+        };
+        assert!(archive.maintain(&mut conn, now).unwrap());
+        assert_eq!(count(&conn), (1, 1));
+        archive.maintain(&mut conn, now + 2.0).unwrap();
+        assert_eq!(count(&conn), (0, 0));
     }
 
     #[test]

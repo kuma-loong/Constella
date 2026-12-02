@@ -30,10 +30,10 @@ pub fn initialize(tx: &Transaction<'_>) -> rusqlite::Result<()> {
           node_id TEXT NOT NULL,
           gpu_uuid TEXT NOT NULL,
           expected_count INTEGER NOT NULL,
-          PRIMARY KEY(bucket_start, bucket_seconds, node_id, gpu_uuid)
-        );
-        CREATE INDEX IF NOT EXISTS idx_nvidia_gpm_rollups_node_bucket_time
-        ON nvidia_gpm_rollups(node_id, bucket_seconds, bucket_start);
+          PRIMARY KEY(bucket_seconds, node_id, bucket_start, gpu_uuid)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_nvidia_gpm_rollups_archive
+        ON nvidia_gpm_rollups(bucket_seconds, bucket_start);
     ",
     )?;
     let mut info = tx.prepare("PRAGMA table_info(nvidia_gpm_rollups)")?;
