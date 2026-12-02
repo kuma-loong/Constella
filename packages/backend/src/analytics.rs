@@ -1,3 +1,5 @@
+mod chart;
+
 use crate::{App, history};
 use axum::Json;
 use axum::body::Bytes;
@@ -17,6 +19,7 @@ const DAY: i64 = 86400;
 #[derive(Deserialize)]
 pub struct Filters {
     range: Option<String>,
+    view: Option<String>,
 }
 
 pub fn range_seconds(name: Option<&str>, default: i64) -> i64 {
@@ -47,11 +50,14 @@ pub async fn node(
     State(app): State<Arc<App>>,
     Path(node): Path<String>,
     Query(filters): Query<Filters>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let span = range_seconds(filters.range.as_deref(), DAY);
-    let key = format!("node:{span}:{node}");
-    cached(app, key, move |conn| {
-        node_analytics(conn, &node, span, unix_time())
+    let chart = filters.view.as_deref() == Some("chart");
+    let gzip = chart && crate::accepts_gzip(&headers);
+    let key = format!("node:{span}:{chart}:{gzip}:{node}");
+    cached_encoded(app, key, gzip, move |conn| {
+        node_analytics(conn, &node, span, unix_time(), chart)
     })
     .await
 }
@@ -59,6 +65,15 @@ pub async fn node(
 pub async fn cached(
     app: Arc<App>,
     key: String,
+    load: impl FnOnce(&Connection) -> rusqlite::Result<Value> + Send + 'static,
+) -> Response {
+    cached_encoded(app, key, false, load).await
+}
+
+async fn cached_encoded(
+    app: Arc<App>,
+    key: String,
+    gzip: bool,
     load: impl FnOnce(&Connection) -> rusqlite::Result<Value> + Send + 'static,
 ) -> Response {
     if app.database.is_none() {
@@ -72,6 +87,16 @@ pub async fn cached(
                 let transaction = conn.unchecked_transaction()?;
                 let json = load(&transaction)?;
                 transaction.commit()?;
+                if gzip {
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    serde_json::to_writer(&mut encoder, &json)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    return encoder
+                        .finish()
+                        .map(Bytes::from)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)));
+                }
                 serde_json::to_vec(&json)
                     .map(Bytes::from)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
@@ -88,7 +113,23 @@ pub async fn cached(
         })
         .await
     {
-        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(body) => {
+            let mut response = (
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::VARY, "Accept-Encoding"),
+                    (header::CACHE_CONTROL, "private, no-cache"),
+                ],
+                body,
+            )
+                .into_response();
+            if gzip {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+            }
+            response
+        }
         Err(status) => {
             let detail = if status == StatusCode::SERVICE_UNAVAILABLE {
                 "analytics_busy"
@@ -100,7 +141,13 @@ pub async fn cached(
     }
 }
 
-fn node_analytics(conn: &Connection, node: &str, span: i64, end: f64) -> rusqlite::Result<Value> {
+fn node_analytics(
+    conn: &Connection,
+    node: &str,
+    span: i64,
+    end: f64,
+    chart: bool,
+) -> rusqlite::Result<Value> {
     let start = end - span as f64;
     let source = if span <= 7 * DAY { 20 } else { 120 };
     let target = ((span + 559) / 560).max(source);
@@ -114,6 +161,26 @@ fn node_analytics(conn: &Connection, node: &str, span: i64, end: f64) -> rusqlit
     } else {
         DAY
     };
+    // Only substitute complete archive buckets that fit both chart grids.
+    // The cursor also moves back when late samples invalidate archived buckets.
+    let window = start..=end;
+    let mut archived = start..start;
+    if source == 20 && target % 120 == 0 && heatmap_width % 120 == 0 {
+        let cursor: Option<f64> = conn.query_row(
+            "SELECT MAX(next_bucket) FROM constella_archive_cursor
+             WHERE table_name = 'gpu_metric_rollups' AND target_seconds = 120",
+            [],
+            |row| row.get(0),
+        )?;
+        let first = (start / 120.0).floor() * 120.0 + 120.0;
+        let last = (end / 120.0).floor() * 120.0;
+        if let Some(limit) = cursor.map(|at| at.min(last)).filter(|at| *at > first) {
+            archived = first..limit;
+        }
+    }
+    if chart {
+        return chart::load(conn, node, &window, source, target, &archived);
+    }
     let gpus = history::fetch(
         conn,
         "SELECT uuid, gpu_index, name, memory_total_mb FROM gpus",
@@ -121,8 +188,8 @@ fn node_analytics(conn: &Connection, node: &str, span: i64, end: f64) -> rusqlit
         "ORDER BY gpu_index ASC",
         [],
     )?;
-    let series = grouped(conn, node, start, end, source, target, false)?;
-    let heatmap = grouped(conn, node, start, end, source, heatmap_width, true)?;
+    let series = grouped(conn, node, &window, source, target, false, &archived)?;
+    let heatmap = grouped(conn, node, &window, source, heatmap_width, true, &archived)?;
     Ok(json!({
         "enabled": true, "generated_at": end, "range_start": start, "range_end": end,
         "timezone": "Asia/Shanghai", "bucket_seconds": target, "node_id": node,
@@ -144,14 +211,22 @@ struct Series {
 fn grouped(
     conn: &Connection,
     node: &str,
-    start: f64,
-    end: f64,
+    window: &std::ops::RangeInclusive<f64>,
     source: i64,
     target: i64,
     heatmap: bool,
+    archived: &std::ops::Range<f64>,
 ) -> rusqlite::Result<Vec<Series>> {
     let mut query = conn.prepare_cached(include_str!("sql/node_analytics.sql"))?;
-    let mut rows = query.query(params![target, source, node, start, end])?;
+    let mut rows = query.query(params![
+        target,
+        source,
+        node,
+        window.start(),
+        window.end(),
+        archived.start,
+        archived.end
+    ])?;
     let mut series = BTreeMap::new();
     let round = |value: f64| round_decimal(value, 10.0);
     while let Some(row) = rows.next()? {
@@ -187,4 +262,119 @@ fn grouped(
     let mut series: Vec<_> = series.into_values().collect();
     series.sort_by_key(|gpu| (gpu.gpu_index.is_none(), gpu.gpu_index.unwrap_or(0)));
     Ok(series)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seven_day_curve_uses_only_complete_archived_intervals() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(include_str!("sql/schema.sql")).unwrap();
+        crate::archive::initialize(&tx).unwrap();
+        tx.commit().unwrap();
+        let first = 3 * DAY;
+        let end = (first + 7 * DAY + 20) as f64;
+        let cursor = first + 240;
+        let insert = |at, width, value, weight| {
+            conn.execute(
+                "INSERT INTO gpu_metric_rollups VALUES
+                 (?1, ?2, 'node', 'gpu', ?3, ?3, ?3, ?3, ?3, ?3, ?3, ?3, ?4)",
+                params![at, width, value, weight],
+            )
+            .unwrap();
+        };
+        // The left archive bucket includes samples outside the requested interval.
+        insert(first, 20, 90, 1);
+        insert(first + 20, 20, 10, 2);
+        insert(first, 120, 50, 3);
+        insert(first + 120, 20, 30, 4);
+        insert(first + 120, 120, 30, 4);
+        // A late sample can make the archive at the cursor stale.
+        insert(cursor, 20, 80, 3);
+        insert(cursor, 120, 20, 1);
+        insert(end as i64, 20, 40, 1);
+        let read = || node_analytics(&conn, "node", 7 * DAY, end, false).unwrap();
+        let expected = read();
+        conn.execute(
+            "INSERT INTO constella_archive_cursor VALUES ('gpu_metric_rollups', 120, ?)",
+            [cursor],
+        )
+        .unwrap();
+        assert_eq!(read(), expected);
+        // Prove the closed middle interval really is read from the archive.
+        conn.execute(
+            "DELETE FROM gpu_metric_rollups WHERE bucket_seconds = 20 AND bucket_start = ?",
+            [first + 120],
+        )
+        .unwrap();
+        assert_eq!(read(), expected);
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    #[test]
+    fn chart_columns_preserve_curve_values_and_missing_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("sql/schema.sql")).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::archive::initialize(&tx).unwrap();
+        tx.commit().unwrap();
+        let end = 50 * DAY + 1800;
+        for (offset, gpu, x) in [
+            (21600, "a", 27),
+            (1200, "b", 3),
+            (300, "b", 7),
+            (0, "a", 44),
+        ] {
+            for width in [20, 120] {
+                conn.execute("INSERT INTO gpu_metric_rollups VALUES (?1,?2,'node',?3,?4*1.25,?4*2,?4*3,?4*4,?4*5,?4*6,?4*7,?4*8,2)",
+                    params![(end-offset)/width*width,width,gpu,x]).unwrap();
+            }
+        }
+        let daily = node_analytics(&conn, "node", DAY, end as f64, false).unwrap();
+        for span in [3600, DAY, 7 * DAY, 30 * DAY] {
+            let legacy = node_analytics(&conn, "node", span, end as f64, false).unwrap();
+            let chart = node_analytics(&conn, "node", span, end as f64, true).unwrap();
+            assert_eq!(chart["bucket_seconds"], legacy["bucket_seconds"]);
+            assert_eq!(chart["heatmap"], daily["heatmap"]);
+            let times = chart["times"].as_array().unwrap();
+            assert!(times.windows(2).all(|w| w[0].as_i64() < w[1].as_i64()));
+            let devices = legacy["series"].as_array().unwrap();
+            assert_eq!(devices.len(), chart["series"].as_array().unwrap().len());
+            for (idx, gpu) in devices.iter().enumerate() {
+                let new = &chart["series"][idx];
+                assert_eq!(new["gpu_uuid"], gpu["gpu_uuid"]);
+                let points = gpu["points"].as_array().unwrap();
+                for (col, metric) in [
+                    "avg_gpu_utilization",
+                    "avg_memory_used_mb",
+                    "avg_power_watts",
+                    "avg_temperature_c",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let values = new["columns"][col].as_array().unwrap();
+                    assert_eq!(values.len(), times.len());
+                    assert_eq!(values.iter().filter(|v| !v.is_null()).count(), points.len());
+                    for (i, t) in times.iter().enumerate() {
+                        assert_eq!(
+                            &values[i],
+                            points
+                                .iter()
+                                .find(|p| &p["bucket_start"] == t)
+                                .map(|p| &p[*metric])
+                                .unwrap_or(&Value::Null)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

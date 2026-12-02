@@ -1,4 +1,22 @@
-WITH aggregated AS (
+WITH samples AS (
+  SELECT bucket_start, gpu_uuid, sample_count,
+    avg_gpu_utilization, max_gpu_utilization, avg_memory_used_mb, max_memory_used_mb,
+    avg_power_watts, max_power_watts, avg_temperature_c, max_temperature_c
+  FROM gpu_metric_rollups
+  WHERE bucket_seconds = ?2 AND node_id = ?3 AND bucket_start >= ?4 AND bucket_start < ?6
+  UNION ALL
+  SELECT bucket_start, gpu_uuid, sample_count,
+    avg_gpu_utilization, max_gpu_utilization, avg_memory_used_mb, max_memory_used_mb,
+    avg_power_watts, max_power_watts, avg_temperature_c, max_temperature_c
+  FROM gpu_metric_rollups
+  WHERE bucket_seconds = 120 AND node_id = ?3 AND bucket_start >= ?6 AND bucket_start < ?7
+  UNION ALL
+  SELECT bucket_start, gpu_uuid, sample_count,
+    avg_gpu_utilization, max_gpu_utilization, avg_memory_used_mb, max_memory_used_mb,
+    avg_power_watts, max_power_watts, avg_temperature_c, max_temperature_c
+  FROM gpu_metric_rollups
+  WHERE bucket_seconds = ?2 AND node_id = ?3 AND bucket_start BETWEEN ?7 AND ?5
+), aggregated AS (
   SELECT CAST(bucket_start / ?1 AS INTEGER) * ?1 AS target_start, gpu_uuid,
     SUM(avg_gpu_utilization * sample_count) / SUM(sample_count) AS avg_gpu,
     MAX(max_gpu_utilization) AS max_gpu,
@@ -9,8 +27,7 @@ WITH aggregated AS (
     SUM(avg_temperature_c * sample_count) / SUM(sample_count) AS avg_temperature,
     MAX(max_temperature_c) AS max_temperature,
     SUM(sample_count) AS total
-  FROM gpu_metric_rollups
-  WHERE bucket_seconds = ?2 AND node_id = ?3 AND bucket_start BETWEEN ?4 AND ?5
+  FROM samples
   GROUP BY target_start, gpu_uuid
   HAVING total > 0
 )

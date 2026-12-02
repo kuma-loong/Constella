@@ -180,6 +180,26 @@ async fn main() -> Result<(), Error> {
     Ok(())
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(','))
+        .any(|v| {
+            let mut parts = v.trim().split(';');
+            parts
+                .next()
+                .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("gzip"))
+                && parts.all(|p| {
+                    p.trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.parse::<f32>().ok())
+                        .is_some_and(|q| q > 0. && q <= 1.)
+                })
+        })
+}
+
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let mut health = app
         .cluster

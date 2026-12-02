@@ -90,6 +90,7 @@ type AnomalyItem = {
 
 type NodeAnalytics = AnalyticsMeta & {
   node_id?: string;
+  times?: number[];
   gpus?: AnalyticsGpu[];
   series?: AnalyticsSeries[];
   heatmap?: AnalyticsHeatmap[];
@@ -120,7 +121,8 @@ type AnalyticsSeries = {
   gpu_uuid: string;
   gpu_index: number | null;
   gpu_name: string | null;
-  points: AnalyticsPoint[];
+  points?: AnalyticsPoint[];
+  columns?: (number | null)[][];
 };
 
 type JobItem = {
@@ -229,6 +231,7 @@ type JobSearchFilters = {
 };
 
 type AnalyticsControllerOptions = {
+  chartView?: boolean;
   overviewElement: HTMLElement;
   nodeElement: HTMLElement;
   jobElement: HTMLElement;
@@ -277,6 +280,7 @@ const CHART_COLORS = [
 ];
 
 export function createAnalyticsController({
+  chartView = false,
   overviewElement,
   nodeElement,
   jobElement,
@@ -545,11 +549,12 @@ export function createAnalyticsController({
     if (route.kind !== "node") return;
     const range = nodeRange;
     const key = `${route.nodeId}:${range}`;
-    const heatmapKey = `${route.nodeId}:${HEATMAP_RANGE}`;
+    const heatmapKey = chartView ? key : `${route.nodeId}:${HEATMAP_RANGE}`;
     if (force) { nodeResponses.delete(key); nodeResponses.delete(heatmapKey); }
     const history = nodeResponses.get(key);
     const heatmap = nodeResponses.get(heatmapKey);
     if (history && heatmap && history === nodePayload && heatmap === nodeHeatmapPayload && nodeKey === key && !nodeError && !nodeHeatmapError) return;
+    if (!force && nodeRequest && nodeKey === key) return;
     nodeRequest?.abort();
     const request = new AbortController();
     nodeRequest = request;
@@ -572,7 +577,7 @@ export function createAnalyticsController({
       const requestedAt = Date.now();
       try {
         const value = await fetchJson<NodeAnalytics>(
-          `/api/analytics/node/${encodeURIComponent(route.nodeId)}?range=${encodeURIComponent(period)}`,
+          `/api/analytics/node/${encodeURIComponent(route.nodeId)}?${chartView ? "view=chart&" : ""}range=${encodeURIComponent(period)}`,
           { signal: request.signal, headers: requestHeaders, monitorDownload: true },
         );
         if (nodeRequest !== request || request.signal.aborted) return;
@@ -592,7 +597,7 @@ export function createAnalyticsController({
         }
       }
     };
-    await Promise.all(range === HEATMAP_RANGE
+    await Promise.all(chartView || range === HEATMAP_RANGE
       ? [update("both", range)]
       : [!history && update("history", range), !heatmap && update("heatmap", HEATMAP_RANGE)]);
     if (nodeRequest === request) nodeRequest = null;
@@ -737,7 +742,7 @@ export function createAnalyticsController({
             : nodeBody(payload, nodeHeatmapPayload, nodeHeatmapLoading)
       }
     `, () => {
-      if (!disabled && payload?.series?.some((item) => item.points.length)) mountNodeChart(payload.series, nodeMetric);
+      if (!disabled && payload?.series?.some(hasNodePoints)) mountNodeChart(payload.series, nodeMetric);
     });
   }
 
@@ -862,7 +867,8 @@ export function createAnalyticsController({
   function nodeBody(payload: NodeAnalytics | null, heatmapPayload: NodeAnalytics | null, heatmapLoading: boolean) {
     const series = payload?.series || [];
     const heatmap = heatmapPayload?.heatmap || [];
-    const hasHeatmap = hourlyHeatmapRows(heatmap, heatmapPayload).some((row) => row.cells.some((cell) => cell.hasData));
+    const heatRows = hourlyHeatmapRows(heatmap, heatmapPayload);
+    const hasHeatmap = heatRows.some((row) => row.cells.some((cell) => cell.hasData));
     return `
       <div class="analytics-grid" data-view-key="grid">
         <article class="analytics-card span-12">
@@ -873,7 +879,7 @@ export function createAnalyticsController({
             }</em>
           </div>
           ${
-            series.some((item) => item.points.length)
+            series.some(hasNodePoints)
               ? lineChart(series, nodeMetric)
             : nodeLoading ? loadingPanel("loading node history")
             : emptyInline(nodeError ? "History unavailable — retry loading" : "no rollup points in this range")
@@ -888,7 +894,7 @@ export function createAnalyticsController({
             heatmapLoading && !heatmapPayload
               ? emptyInline("loading GPU heatmap")
               : hasHeatmap
-              ? heatmapChart(heatmap, heatmapPayload)
+              ? heatmapChart(heatRows)
               : emptyInline(nodeHeatmapError ? "Heatmap unavailable — retry loading" : "No GPU history for the past 12 hours")
           }
         </article>
@@ -991,7 +997,7 @@ export function createAnalyticsController({
       series,
       metric,
       alignedData: alignedJobChartData,
-      valueAt: jobMetricValue,
+      hasPoints: item => item.points.length > 0,
       labels: (item) => item.label,
       height: chartHeight(),
       minPointWidth: JOB_CHART_PX_PER_POINT,
@@ -1005,7 +1011,7 @@ export function createAnalyticsController({
       series,
       metric,
       alignedData: alignedJobChartData,
-      valueAt: jobMetricValue,
+      hasPoints: item => item.points.length > 0,
       labels: (item) => item.label,
       height: expandedChartHeight(),
       minPointWidth: 2.2,
@@ -1165,8 +1171,13 @@ export function createAnalyticsController({
       target: nodeElement.querySelector<HTMLElement>("[data-node-chart]"),
       series,
       metric,
-      alignedData: alignedChartData,
-      valueAt: metricValue,
+      hasPoints: hasNodePoints,
+      alignedData: (items, selected) => {
+        const starts = nodePayload?.times;
+        if (!starts) return alignedChartData(items, selected);
+        const index = NODE_METRICS.findIndex(m => m.key === selected);
+        return { starts, data: [starts, ...items.map(gpu => gpu.columns![index])] as uPlot.AlignedData };
+      },
       labels: (item) => `GPU${item.gpu_index ?? "?"}`,
       show: (item) => isGpuSelected(item.gpu_uuid),
       height: chartHeight(),
@@ -1290,12 +1301,12 @@ function jobResolutionButtons(selected: JobResolution, hourlyOnly = false) {
   `;
 }
 
-function mountMetricChart<T extends { points: P[] }, P>({
+function mountMetricChart<T>({
   target,
   series,
   metric,
   alignedData,
-  valueAt,
+  hasPoints,
   labels,
   show,
   height,
@@ -1305,7 +1316,7 @@ function mountMetricChart<T extends { points: P[] }, P>({
   series: T[];
   metric: ChartMetric;
   alignedData: (series: T[], metric: ChartMetric) => { starts: number[]; data: uPlot.AlignedData };
-  valueAt: (point: P, metric: ChartMetric) => number | null;
+  hasPoints: (item: T) => boolean;
   labels: (item: T, index: number) => string;
   show?: (item: T) => boolean;
   height: number;
@@ -1314,17 +1325,20 @@ function mountMetricChart<T extends { points: P[] }, P>({
   if (!target) {
     return null;
   }
-  const plotSeries = series.filter((item) => item.points.length);
+  const plotSeries = series.filter(hasPoints);
   const chartData = alignedData(plotSeries, metric);
   if (!chartData.starts.length) {
     return null;
   }
   const metricDef = JOB_METRICS.find((item) => item.key === metric) || NODE_METRICS[0];
-  const visibleValues = plotSeries
-    .filter((item) => (show ? show(item) : true))
-    .flatMap((item) => item.points.map((point) => valueAt(point, metric)))
-    .filter((value): value is number => value !== null && Number.isFinite(value));
-  const maxValue = metricDef.max || Math.max(1, ...visibleValues) * 1.08;
+  let peak = 1;
+  if (!metricDef.max) {
+    plotSeries.forEach((item, i) => {
+      if (show && !show(item)) return;
+      for (const v of chartData.data[i + 1]) if (v != null && Number.isFinite(v)) peak = Math.max(peak, v);
+    });
+  }
+  const maxValue = metricDef.max || peak * 1.08;
   const colors = chartColors();
   const resizeTarget = minPointWidth ? target.parentElement || target : target;
   const targetWidth = chartTargetWidth(resizeTarget);
@@ -1547,8 +1561,7 @@ type HourlyHeatRow = {
   cells: HourlyHeatCell[];
 };
 
-function heatmapChart(items: AnalyticsHeatmap[], payload: NodeAnalytics | null) {
-  const rows = hourlyHeatmapRows(items, payload);
+function heatmapChart(rows: HourlyHeatRow[]) {
   return `
     <div class="heatmap-scroll">
       <div class="heatmap">
@@ -1657,9 +1670,13 @@ function metricLabel(metric: ChartMetric) {
   return JOB_METRICS.find((item) => item.key === metric)?.label || "GPU";
 }
 
+function hasNodePoints(item: AnalyticsSeries) {
+  return !!(item.columns?.[0]?.length || item.points?.length);
+}
+
 function alignedChartData(series: AnalyticsSeries[], metric: ChartMetric) {
-  return alignBucketSeries<AnalyticsSeries, AnalyticsPoint>(
-    series,
+  return alignBucketSeries<{points: AnalyticsPoint[]}, AnalyticsPoint>(
+    series.map(item => ({points: item.points ?? []})),
     (point) => metricValue(point, metric),
   );
 }

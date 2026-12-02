@@ -48,10 +48,10 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const element = () => ({ innerHTML: '', querySelector: () => null, querySelectorAll: () => [] });
 const payload = node => ({ enabled: true, node_id: node, range_end: Date.now() / 1000, series: [], heatmap: [{ gpu_index: 0, buckets: [{ bucket_start: Math.floor(Date.now() / 3_600_000) * 3600, sample_count: 10, avg_gpu_utilization: 80 }] }] });
 const response = data => ({ ok: true, json: async () => data });
-function controller(env) {
+function controller(env, chartView = false) {
   const node = element();
   let route = { kind: 'node', nodeId: 'A' };
-  const c = env.load('analytics').createAnalyticsController({ overviewElement: element(), nodeElement: node, jobElement: element(), currentRoute: () => route, renderIcons: () => {} });
+  const c = env.load('analytics').createAnalyticsController({ chartView, overviewElement: element(), nodeElement: node, jobElement: element(), currentRoute: () => route, renderIcons: () => {} });
   return { c, node, setRoute: value => { route = value; }, route: () => route };
 }
 
@@ -464,4 +464,24 @@ test('compressed snapshots decode as JSON and a retired socket cannot deliver la
   live.dispose();
   await new Promise(r => setTimeout(r, 15));
   assert.equal(messages.length, 1);
+});
+
+test('compact node ranges fetch the curve and heatmap together and reuse an active request', async () => {
+  let complete;
+  const urls = [];
+  const env = environment({ fetch: async url => {
+    urls.push(url);
+    return await new Promise(resolve => { complete = () => resolve(response(payload('A'))); });
+  } });
+  const { c, node, route } = controller(env, true);
+  const first = c.fetchNode(route());
+  await tick();
+  complete();
+  await first;
+  c.handleClick({ dataset: { analyticsAction: 'node-range', range: '7d' } });
+  await c.fetchNode(route());
+  assert.deepEqual(urls, ['/api/analytics/node/A?view=chart&range=24h', '/api/analytics/node/A?view=chart&range=7d']);
+  complete();
+  await tick();
+  assert.match(node.innerHTML, /heatmap-scroll/);
 });
