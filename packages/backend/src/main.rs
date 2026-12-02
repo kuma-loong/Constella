@@ -158,9 +158,17 @@ async fn main() -> Result<(), Error> {
         .route("/api/agents/ws", get(agent_ws))
         .with_state(app.clone());
     if let Some(frontend) = env::var_os("CONSTELLA_FRONTEND_DIST") {
-        router = router.fallback_service(ServeDir::new(&frontend).fallback(ServeFile::new(
-            std::path::Path::new(&frontend).join("index.html"),
-        )));
+        let files = Router::new()
+            .fallback_service(
+                ServeDir::new(&frontend)
+                    .precompressed_br()
+                    .precompressed_gzip()
+                    .fallback(ServeFile::new(
+                        std::path::Path::new(&frontend).join("index.html"),
+                    )),
+            )
+            .layer(axum::middleware::map_response(static_headers));
+        router = router.fallback_service(files);
     }
     if app.lab.is_some() {
         router = lab::protect(router, app.clone());
@@ -198,6 +206,31 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                         .is_some_and(|q| q > 0. && q <= 1.)
                 })
         })
+}
+
+async fn static_headers(uri: axum::http::Uri, mut response: Response) -> Response {
+    let asset = uri
+        .path()
+        .strip_prefix("/assets/")
+        .and_then(|name| name.rsplit_once('.'));
+    if let Some((stem, "js" | "css" | "woff2")) = asset
+        && stem.len() >= 9
+        && stem.as_bytes()[stem.len() - 9] == b'-'
+        && response.status().is_success()
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| !value.as_bytes().starts_with(b"text/html"))
+    {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable".parse().unwrap(),
+        );
+        response
+            .headers_mut()
+            .append(header::VARY, "Accept-Encoding".parse().unwrap());
+    }
+    response
 }
 
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
