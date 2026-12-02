@@ -10,6 +10,26 @@ export default defineConfig({
   plugins: [
     preact(),
     {
+      name: "stream-entry",
+      apply: "build",
+      transformIndexHtml: {
+        order: "post",
+        handler(html, ctx) {
+          const modules: Record<string, string> = { ProfilePage: "profile", AccountPage: "account", AdminPage: "admin" };
+          for (const chunk of Object.values(ctx.bundle ?? {})) {
+            if (chunk.type === "chunk" && chunk.isDynamicEntry && modules[chunk.name]) {
+              html = html.replace("</head>", `<meta name="constella-module-${modules[chunk.name]}" content="/${chunk.fileName}"></head>`);
+            }
+          }
+          const entry = html.match(/<script type="module"[^>]+src="[^"]+"[^>]*><\/script>/)?.[0];
+          if (!entry) throw new Error("Missing app module entry");
+          // Async modules run before EOF. Put the entry after the root it mounts into.
+          return html.replace(entry, "").replace("</body>",
+            entry.replace('type="module"', 'type="module" async') + "\n<!--constella-initial-reads-->\n</body>");
+        },
+      },
+    },
+    {
       name: "compress-static-assets",
       apply: "build",
       writeBundle(options, bundle) {

@@ -4,6 +4,7 @@ mod archive;
 mod backup;
 mod cluster;
 mod db;
+mod document;
 mod gpm_rollup;
 mod highres;
 mod highres_stream;
@@ -168,7 +169,23 @@ async fn main() -> Result<(), Error> {
                     )),
             )
             .layer(axum::middleware::map_response(static_headers));
-        router = router.fallback_service(files);
+        if app.lab.is_none()
+            && let Ok(shell) =
+                std::fs::read_to_string(std::path::Path::new(&frontend).join("index.html"))
+            && shell.contains(document::MARKER)
+        {
+            let state = (
+                app.clone(),
+                Arc::new(shell),
+                document::InitialApi(router.clone()),
+            );
+            router = router.fallback_service(files.layer(axum::middleware::from_fn_with_state(
+                state,
+                document::community,
+            )));
+        } else {
+            router = router.fallback_service(files);
+        }
     }
     if app.lab.is_some() {
         router = lab::protect(router, app.clone());

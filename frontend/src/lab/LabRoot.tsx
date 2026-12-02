@@ -4,22 +4,49 @@ import { AUTHENTICATION_REQUIRED, requestAuthentication } from "../requests";
 import type { AppExtension, AppRoute, ExtensionRoute } from "../app-extension";
 import { Icon } from "../components";
 import { LAB_HEADERS, LabApiError, labRequest } from "./api";
-import { ProfilePage } from "./ProfilePage";
-import { AccountPage } from "./AccountPage";
-import { AdminPage } from "./AdminPage";
+import { lazy, Suspense } from "preact/compat";
 import { OnboardingDialog } from "./OnboardingDialog";
 import { labRoleLabel, type LabUser } from "./types";
 
+import type { PerformanceNode } from "../performance";
+import type { Settings } from "../types";
+
+const ProfilePage = lazy(() => import("./ProfilePage").then(({ ProfilePage }) => ({ default: ProfilePage })));
+const AccountPage = lazy(() => import("./AccountPage").then(({ AccountPage }) => ({ default: AccountPage })));
+const AdminPage = lazy(() => import("./AdminPage").then(({ AdminPage }) => ({ default: AdminPage })));
+
+function readBootstrap(): { user: LabUser; settings: Settings; performanceNodes?: PerformanceNode[] } | null {
+  const element = document.getElementById("constella-bootstrap");
+  if (!element) return null;
+  try {
+    const value = JSON.parse(element.textContent || "null");
+    return value?.user?.id && value.settings ? value : null;
+  } catch {
+    return null;
+  } finally {
+    element.remove();
+  }
+}
+const bootstrap = readBootstrap();
+
+function canonicalize(user: LabUser) {
+  const path = window.location.pathname;
+  const next = user.role === "viewer" && ["/profile", "/profile/settings", "/account", "/management", "/admin"].includes(path)
+    ? "/overview" : canonicalLabPath(path, user.role === "admin");
+  if (next && next !== path) window.history.replaceState(null, "", next);
+}
+if (bootstrap) canonicalize(bootstrap.user);
+
 export function LabRoot() {
   const [authenticationRequired, setAuthenticationRequired] = useState(false);
-  const [user, setUser] = useState<LabUser | null>(null);
+  const [user, setUser] = useState<LabUser | null>(bootstrap?.user ?? null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.edition = "lab";
     const expired = () => setAuthenticationRequired(true);
     window.addEventListener(AUTHENTICATION_REQUIRED, expired);
-    void loadUser();
+    if (!bootstrap) void loadUser();
     return () => {
       window.removeEventListener(AUTHENTICATION_REQUIRED, expired);
       delete document.documentElement.dataset.edition;
@@ -29,10 +56,7 @@ export function LabRoot() {
   async function loadUser() {
     try {
       const payload = await labRequest<{ user: LabUser }>("/api/lab/me");
-      const canonicalPath = payload.user.role === "viewer" && ["/profile", "/profile/settings", "/account", "/management", "/admin"].includes(window.location.pathname) ? "/overview" : canonicalLabPath(window.location.pathname, payload.user.role === "admin");
-      if (canonicalPath && canonicalPath !== window.location.pathname) {
-        window.history.replaceState(null, "", canonicalPath);
-      }
+      canonicalize(payload.user);
       setUser(payload.user);
       setError(null);
     } catch (caught) {
@@ -52,11 +76,11 @@ export function LabRoot() {
       isPath: (pathname) => ["/profile", "/profile/settings", "/management", "/account", "/admin"].includes(pathname),
       renderNavigation: (route) => user.role === "viewer" ? null : <LabNavigation route={route} canManageLab={canManageLab} />,
       renderHeaderActions: () => <UserMenu user={user} />,
-      renderPage: (route, snapshot) => route.key === "management" && canManageLab
+      renderPage: (route, snapshot) => <Suspense fallback={<p role="status">Loading page…</p>}>{route.key === "management" && canManageLab
         ? <AdminPage currentUser={user} onUserChange={setUser} snapshot={snapshot} />
         : user.role === "viewer" ? <p>Read-only access does not include a personal dashboard.</p>
         : route.key === "account" ? <AccountPage user={user} onUserChange={setUser} />
-        : <ProfilePage user={user} snapshot={snapshot} />,
+        : <ProfilePage user={user} snapshot={snapshot} />}</Suspense>,
       canManageSettings: canManageLab,
       showNodeProcessDetails: false,
       requestHeaders: LAB_HEADERS,
@@ -87,7 +111,7 @@ export function LabRoot() {
   if (needsOnboarding) {
     return <OnboardingDialog user={user} onUserChange={setUser} />;
   }
-  return <App extension={extension} />;
+  return <App extension={extension} initialSettings={bootstrap?.settings} initialNodes={bootstrap?.performanceNodes} chartView={!!bootstrap} />;
 }
 
 function parseRoute(pathname: string, canManageLab: boolean): ExtensionRoute | null {

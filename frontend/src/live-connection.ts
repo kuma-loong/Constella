@@ -4,7 +4,7 @@ export function connectLive(options: {
   state: (state: "connecting" | "live" | "offline" | "error") => void;
   // HTTP can distinguish an expired Access session from an opaque WS handshake failure.
   recover: (manual: boolean) => Promise<boolean | void> | boolean | void;
-  refresh?: () => void;
+  refresh?: (manual: boolean) => void;
   interval: () => number;
 }) {
   let socket: WebSocket | null = null;
@@ -111,7 +111,7 @@ export function connectLive(options: {
     window.clearTimeout(reconnectTimer);
     reconnectTimer = 0;
     connect();
-    options.refresh?.();
+    options.refresh?.(manual);
     void probe(manual);
   }
   const recover = () => resume(false);

@@ -12,4 +12,7 @@ if (!appRoot) {
   throw new Error("Missing element: app");
 }
 
-render(<App />, appRoot);
+const bootstrap = document.getElementById("constella-bootstrap");
+const initial = bootstrap ? JSON.parse(bootstrap.textContent || "{}") : undefined;
+bootstrap?.remove();
+render(<App initialSettings={initial?.settings} initialNodes={initial?.performanceNodes} chartView={!!initial} />, appRoot);

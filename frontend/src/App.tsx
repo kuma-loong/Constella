@@ -1,30 +1,4 @@
-import {
-  Activity,
-  AlertTriangle,
-  BarChart3,
-  Clock3,
-  ChevronDown,
-  Cpu,
-  Database,
-  Gauge,
-  LineChart,
-  ListTree,
-  Maximize2,
-  Monitor,
-  Moon,
-  Pause,
-  Play,
-  RefreshCw,
-  Search,
-  Server,
-  Sun,
-  Table2,
-  Thermometer,
-  Users,
-  X,
-  Zap,
-  createIcons,
-} from "lucide";
+import { renderAnalyticsIcons } from "./icons";
 import type { JSX } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { createAnalyticsController, type Route } from "./analytics";
@@ -35,46 +9,20 @@ import { TelemetryNotice } from "./telemetry-health";
 import { NodeConnectionNotice } from "./NodeConnectionState";
 import { fetchJson, RequestError } from "./requests";
 import { Fabric, GpuGrid, Header, ProcessSection, Summary } from "./components";
-import { PerformancePage } from "./performance";
+import { PerformancePage, type PerformanceNode } from "./performance";
+import { discardInitialReads } from "./initial-reads";
 import { applyDocumentTheme, readThemeMode } from "./theme";
 import type { ClusterSnapshot, LiveState, Settings, ThemeMode } from "./types";
-
-const iconSet = {
-  Activity,
-  AlertTriangle,
-  BarChart3,
-  Clock3,
-  ChevronDown,
-  Cpu,
-  Database,
-  Gauge,
-  LineChart,
-  ListTree,
-  Maximize2,
-  Monitor,
-  Moon,
-  Pause,
-  Play,
-  RefreshCw,
-  Search,
-  Server,
-  Sun,
-  Table2,
-  Thermometer,
-  Users,
-  X,
-  Zap,
-};
 
 type AnalyticsController = ReturnType<typeof createAnalyticsController>;
 
 const DEFAULT_REFRESH_INTERVALS = [0.5, 1, 2, 5];
 const COLLAPSE_STORAGE_KEY = "constella.collapsed";
 
-export default function App({ extension }: { extension?: AppExtension }) {
+export default function App({ extension, initialSettings, initialNodes, chartView = false }: { extension?: AppExtension; initialSettings?: Settings; initialNodes?: PerformanceNode[]; chartView?: boolean }) {
   const [snapshot, setSnapshot] = useState<ClusterSnapshot | null>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [currentRefreshInterval, setCurrentRefreshInterval] = useState<number | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(initialSettings ?? null);
+  const [currentRefreshInterval, setCurrentRefreshInterval] = useState<number | null>(initialSettings?.refresh_interval ?? null);
   const [refreshPending, setRefreshPending] = useState(false);
   const [paused, setPaused] = useState(false);
   const [liveState, setLiveState] = useState<LiveState>("connecting");
@@ -83,6 +31,8 @@ export default function App({ extension }: { extension?: AppExtension }) {
   const [prefersDark, setPrefersDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => readCollapsedSections());
 
+  const visitedPerformance = useRef(false);
+  if (route.kind === "performance") visitedPerformance.current = true;
   const pausedRef = useRef(paused);
   const latestSnapshotRef = useRef<ClusterSnapshot | null>(null);
   const settingsRef = useRef<Settings | null>(null);
@@ -110,7 +60,7 @@ export default function App({ extension }: { extension?: AppExtension }) {
     if (window.location.pathname === "/") {
       window.history.replaceState(null, "", "/overview");
     }
-    const onPopState = () => setRoute(currentRoute(extension));
+    const onPopState = () => { discardInitialReads(); setRoute(currentRoute(extension)); };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
@@ -127,21 +77,18 @@ export default function App({ extension }: { extension?: AppExtension }) {
   }, [prefersDark, themeMode]);
 
   useEffect(() => {
-    createIcons({ icons: iconSet });
-  });
-
-  useEffect(() => {
     if (!overviewAnalyticsRef.current || !nodeHistoryRef.current || !jobCurvesRef.current || analyticsRef.current) {
       return;
     }
     analyticsRef.current = createAnalyticsController({
+      chartView,
       overviewElement: overviewAnalyticsRef.current,
       nodeElement: nodeHistoryRef.current,
       jobElement: jobCurvesRef.current,
       currentRoute: () => coreRoute(routeRef.current),
       requestHeaders: extension?.requestHeaders,
       onAuthenticationRequired: extension?.onAuthenticationRequired,
-      renderIcons: () => createIcons({ icons: iconSet }),
+      renderIcons: renderAnalyticsIcons,
     });
     return () => { analyticsRef.current?.dispose(); analyticsRef.current = null; };
   }, []);
@@ -168,16 +115,14 @@ export default function App({ extension }: { extension?: AppExtension }) {
     }
     if (nextRoute.kind === "overview") {
       controller.renderOverview();
-      createIcons({ icons: iconSet });
+      renderAnalyticsIcons();
       void controller.fetchOverview(force);
     } else if (nextRoute.kind === "node") {
-      controller.renderNode(nextRoute);
-      createIcons({ icons: iconSet });
-      void controller.fetchNode(nextRoute);
+      void controller.fetchNode(nextRoute, force);
     } else if (nextRoute.kind === "jobs") {
       controller.syncJobsLocation(window.location.search);
       controller.renderJobs();
-      createIcons({ icons: iconSet });
+      renderAnalyticsIcons();
       void controller.fetchJobs();
     }
   }
@@ -192,14 +137,10 @@ export default function App({ extension }: { extension?: AppExtension }) {
       state: setLiveState,
       interval: () => settingsRef.current?.refresh_interval ?? 1,
       recover: fetchSnapshot,
-      refresh: () => {
-        const current = coreRoute(routeRef.current);
-        if (current.kind === "node") void analyticsRef.current?.fetchNode(current, true);
-        else syncAnalyticsRoute(routeRef.current, true);
-      },
+      refresh: (manual) => syncAnalyticsRoute(routeRef.current, manual),
     });
     liveRef.current = connection;
-    void fetchSettings();
+    if (!initialSettings) void fetchSettings();
     // The socket sends a complete snapshot on connect. Use HTTP if that handshake is slow.
     const fallback = window.setTimeout(() => {
       if (!latestSnapshotRef.current && !snapshotRequest.current) void fetchSnapshot().catch(() => {});
@@ -293,6 +234,7 @@ export default function App({ extension }: { extension?: AppExtension }) {
     if (nextLocation !== currentLocation) {
       window.history.pushState(null, "", nextLocation);
     }
+    discardInitialReads();
     setRoute(currentRoute(extension));
     if (target.hash) {
       window.requestAnimationFrame(() => document.getElementById(target.hash.slice(1))?.scrollIntoView({ block: "start" }));
@@ -391,13 +333,13 @@ export default function App({ extension }: { extension?: AppExtension }) {
         <TelemetryNotice snapshot={snapshot} />
         {route.kind === "node" ? <NodeConnectionNotice node={selectedNode} now={snapshot?.timestamp} /> : null}
         <section class="summary-grid" hidden={route.kind === "performance" || route.kind === "extension"}>
-          <Summary snapshot={snapshot} route={coreRoute(route)} selectedNode={selectedNode} />
+          {route.kind !== "performance" && route.kind !== "extension" && <Summary snapshot={snapshot} route={coreRoute(route)} selectedNode={selectedNode} />}
         </section>
 
-        <PerformancePage snapshot={snapshot} visible={route.kind === "performance"} />
+        {visitedPerformance.current && <PerformancePage initialNodes={initialNodes} snapshot={snapshot} visible={route.kind === "performance"} />}
 
         <section class="fabric-band" hidden={route.kind !== "overview"}>
-          {snapshot ? <Fabric snapshot={snapshot} /> : <div class="empty-panel">waiting for cluster fabric</div>}
+          {route.kind === "overview" && (snapshot ? <Fabric snapshot={snapshot} /> : <div class="empty-panel">waiting for cluster fabric</div>)}
         </section>
 
         <section class="analytics-section" ref={overviewAnalyticsRef} hidden={route.kind !== "overview"} />

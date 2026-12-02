@@ -12,7 +12,7 @@ mod store;
 pub use schema::migrate;
 pub use store::user_by_id;
 
-use crate::{App, Error};
+use crate::{App, Error, document};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
@@ -31,6 +31,7 @@ pub struct Lab {
     accounts: accounts::Policy,
     activity_readers: Arc<tokio::sync::Semaphore>,
     bootstrap: String,
+    shell: Option<String>,
     origin: String,
 }
 
@@ -62,6 +63,9 @@ impl Lab {
         let access = access::Access::new(issuer, &setting("CONSTELLA_ACCESS_AUD")?)?;
         let store = store::Store::open(Path::new(&setting("CONSTELLA_LAB_DB_PATH")?))?;
         Ok(Self {
+            shell: env::var_os("CONSTELLA_FRONTEND_DIST")
+                .map(|dir| std::fs::read_to_string(Path::new(&dir).join("index.html")))
+                .transpose()?,
             access,
             store,
             bootstrap,
@@ -74,9 +78,12 @@ impl Lab {
 }
 
 pub fn protect(router: Router, app: Arc<App>) -> Router {
-    router
+    let protected = router
         .merge(api::routes(app.clone()))
-        .layer(middleware::from_fn_with_state(app, authenticate))
+        .layer(middleware::from_fn_with_state(app, authenticate));
+    protected
+        .clone()
+        .layer(axum::Extension(document::InitialApi(protected)))
 }
 
 fn reject(status: StatusCode, code: &str, request: &str) -> Response {
@@ -137,7 +144,17 @@ impl Drop for OverviewTiming {
 
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if request.uri().path() != "/api/analytics/overview" {
-        return authenticated(app, request, next, None).await;
+        let timed = request.uri().path().starts_with("/api/analytics/node/")
+            || get_header(request.headers(), "accept").is_some_and(|a| a.contains("text/html"));
+        let started = std::time::Instant::now();
+        let mut response = authenticated(app, request, next, None).await;
+        if timed {
+            let value = format!("origin;dur={:.1}", started.elapsed().as_secs_f64() * 1000.);
+            response
+                .headers_mut()
+                .insert("server-timing", HeaderValue::from_str(&value).unwrap());
+        }
+        return response;
     }
     let mut timing = OverviewTiming {
         started: std::time::Instant::now(),
@@ -177,12 +194,38 @@ async fn authenticated(
     let Ok(identity) = lab.access.verify(&token).await else {
         return reject(StatusCode::UNAUTHORIZED, "invalid_access_identity", &id);
     };
+    let document = *request.method() == Method::GET
+        && lab.shell.is_some()
+        && (matches!(
+            path,
+            "/" | "/overview"
+                | "/jobs"
+                | "/performance"
+                | "/profile"
+                | "/profile/settings"
+                | "/account"
+                | "/management"
+                | "/admin"
+                | "/index.html"
+        ) || path.starts_with("/nodes/"))
+        && get_header(request.headers(), "accept").is_some_and(|v| v.contains("text/html"));
     let expires = identity.expires;
     let bootstrap = lab.bootstrap.clone();
     let audit_id = id.clone();
-    let user = match lab
+    let (user, document_user) = match lab
         .store
-        .run(move |conn| store::resolve(conn, &identity, &bootstrap, &audit_id))
+        .run(move |conn| {
+            let user = store::resolve(conn, &identity, &bootstrap, &audit_id)?;
+            let payload = if document && user.status == "active" {
+                Some(
+                    store::user_payload(conn, &user.id)?
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                )
+            } else {
+                None
+            };
+            Ok((user, payload))
+        })
         .await
     {
         Ok(user) => user,
@@ -195,7 +238,11 @@ async fn authenticated(
             );
         }
     };
-    if user.status != "active" {
+    if user.status != "active"
+        || document_user
+            .as_ref()
+            .is_some_and(|payload| payload["status"] != "active")
+    {
         return reject(StatusCode::FORBIDDEN, "user_not_active", &id);
     }
     let method = request.method();
@@ -215,6 +262,18 @@ async fn authenticated(
         || get_header(request.headers(), "x-constella-request") != Some("same-origin"))
     {
         return reject(StatusCode::FORBIDDEN, "csrf_check_failed", &id);
+    }
+    if let (Some(payload), Some(shell)) = (document_user, lab.shell.as_deref()) {
+        let needs_onboarding =
+            payload["onboarding_completed_at"].is_null() && payload["role"] != "viewer";
+        let data = document::bootstrap(&app, path, Some(payload), needs_onboarding);
+        let mut response = document::render(shell, &data, &request, &user.role, needs_onboarding);
+        headers(&mut response, &id);
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return response;
     }
     request.extensions_mut().insert(Session {
         user,
