@@ -30,12 +30,15 @@ struct Stats {
     archive_healthy: AtomicBool,
 }
 
+const ACTIVE_READERS: usize = 4;
+
 pub struct Database {
     path: PathBuf,
     queue: Option<mpsc::Sender<Ingest>>,
     writer: Option<std::thread::JoinHandle<()>>,
     stats: Arc<Stats>,
     readers: Arc<Semaphore>,
+    read_admission: Arc<Semaphore>,
 }
 
 impl Database {
@@ -60,7 +63,8 @@ impl Database {
             queue: Some(queue),
             writer: Some(writer),
             stats,
-            readers: Arc::new(Semaphore::new(4)),
+            readers: Arc::new(Semaphore::new(ACTIVE_READERS)),
+            read_admission: Arc::new(Semaphore::new(2 * ACTIVE_READERS)),
         })
     }
 
@@ -100,10 +104,12 @@ impl Database {
         T: Send + 'static,
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let slot = self.readers.clone().try_acquire_owned()?;
+        // Queue one wave of requests without increasing concurrent disk readers.
+        let admitted = self.read_admission.clone().try_acquire_owned()?;
+        let slot = self.readers.clone().acquire_owned().await?;
         let path = self.path.clone();
         Ok(tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _permits = (admitted, slot);
             let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             conn.busy_timeout(Duration::from_secs(3))?;
             read(&conn)
@@ -432,6 +438,41 @@ fn write_sample(
 mod tests {
     use super::*;
     use constella_protocol::{Gpu, Process};
+
+    #[tokio::test]
+    async fn cancelling_a_queued_reader_returns_its_admission_slot() {
+        let path =
+            std::env::temp_dir().join(format!("constella-readers-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open(path.clone(), 8).unwrap();
+        let active = db
+            .readers
+            .clone()
+            .acquire_many_owned(ACTIVE_READERS as u32)
+            .await
+            .unwrap();
+        let occupied = db
+            .read_admission
+            .clone()
+            .acquire_many_owned((ACTIVE_READERS * 2 - 1) as u32)
+            .await
+            .unwrap();
+        {
+            let mut waiting = Box::pin(db.read(|_| Ok(())));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(
+                db.read(|_| Ok(()))
+                    .await
+                    .unwrap_err()
+                    .is::<tokio::sync::TryAcquireError>()
+            );
+        }
+        assert_eq!(db.read_admission.available_permits(), 1);
+        drop(active);
+        assert!(db.read(|_| Ok(())).await.is_ok());
+        drop(occupied);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn history_reads_allocations_and_sessions_through_covering_indexes() {
