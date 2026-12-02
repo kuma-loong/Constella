@@ -25,6 +25,12 @@ if [[ "$action" == backup || "$action" == backup-lab ]]; then
 fi
 [[ $# == 0 ]] || { echo "Unexpected arguments" >&2; exit 2; }
 
+if [[ "$action" == watch ]]; then
+  exec > >(while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%(%Y-%m-%dT%H:%M:%S%z)T %s\n' -1 "$line"
+  done) 2>&1
+fi
+
 source "$root/config/stack.env"
 export CONSTELLA_EDITION=${CONSTELLA_EDITION:-lab}
 remote_instance=${CONSTELLA_REMOTE_INSTANCE:-rust-manager}
@@ -205,7 +211,7 @@ case "$action" in
       if manager_healthy 2>/dev/null; then
         start_agents restart_agent || true
       else
-        printf '%s Manager unavailable, skipping remote checks\n' "$(date -Is)"
+        echo 'Manager unavailable, skipping remote checks'
       fi
       sleep "$interval" &
       timer=$!
