@@ -485,3 +485,22 @@ test('compact node ranges fetch the curve and heatmap together and reuse an acti
   await tick();
   assert.match(node.innerHTML, /heatmap-scroll/);
 });
+
+test('document reads are one-shot, match the GET URL and respect cancellation', async () => {
+  const env = environment();
+  const doc = env.document;
+  doc.querySelectorAll = () => ['A', 'B'].map((content, i) => ({ content, dataset: {index: String(i)}, remove() {} }));
+  doc.getElementById = () => ({ textContent: '{"node_id":"A"}', remove() {} });
+  doc.readyState = 'loading';
+  const { takeInitialRead } = env.load('initial-reads');
+  const controller = new AbortController();
+  assert.equal(takeInitialRead('C', controller.signal), null);
+  const result = takeInitialRead('A', controller.signal);
+  doc.emit('DOMContentLoaded');
+  assert.equal((await result).node_id, 'A');
+  assert.equal(takeInitialRead('A', controller.signal), null);
+  const abandoned = takeInitialRead('B', controller.signal);
+  controller.abort();
+  assert.equal(await abandoned, null);
+  assert.equal(env.timers.size, 0);
+});

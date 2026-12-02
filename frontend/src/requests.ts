@@ -1,3 +1,4 @@
+import { discardInitialReads, takeInitialRead } from "./initial-reads";
 export class RequestError extends Error {
   constructor(public status: number, public payload?: unknown, public requestId?: string) {
     super(`Request failed (${status})`);
@@ -26,6 +27,15 @@ export async function fetchJson<T>(url: string, { monitorDownload, ...options }:
   let timer = window.setTimeout(timeout, 15_000);
   const deadline = monitorDownload ? window.setTimeout(timeout, 120_000) : undefined;
   try {
+    if (options.method && options.method !== "GET") {
+      discardInitialReads();
+    } else {
+      const pending = takeInitialRead<T>(url, controller.signal);
+      if (pending) {
+        const initial = await pending;
+        if (initial !== null) return initial;
+      }
+    }
     const headers = new Headers(options.headers);
     headers.set("X-Requested-With", "XMLHttpRequest");
     const response = await fetch(url, {
