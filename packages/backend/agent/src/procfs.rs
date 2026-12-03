@@ -1,6 +1,6 @@
 use constella_protocol::Process;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 struct Cache {
     users: HashMap<u32, Option<String>>,
     users_at: Instant,
-    processes: HashMap<(u32, u64), Process>,
 }
 
 pub struct Procfs {
@@ -37,16 +36,12 @@ impl Procfs {
             cache: Mutex::new(Cache {
                 users: HashMap::new(),
                 users_at: Instant::now(),
-                processes: HashMap::new(),
             }),
         }
     }
 
-    pub fn prune(&self, active_pids: &HashSet<u32>) {
+    pub fn refresh_users(&self) {
         let mut cache = self.cache.lock().unwrap();
-        cache
-            .processes
-            .retain(|(pid, _), _| active_pids.contains(pid));
         if cache.users_at.elapsed() >= Duration::from_secs(300) {
             cache.users.clear();
             cache.users_at = Instant::now();
@@ -57,17 +52,7 @@ impl Procfs {
         let directory = format!("/proc/{pid}");
         let path = Path::new(&directory);
         let stat = read_stat(path);
-        if let Some(ref s) = stat {
-            let cache = self.cache.lock().unwrap();
-            if let Some(cached) = cache.processes.get(&(pid, s.start_ticks)) {
-                let mut process = cached.clone();
-                process.runtime_seconds =
-                    process.process_start_time.map(|started| (now - started).max(0.0) as u64);
-                return process;
-            }
-        }
         let ppid = stat.as_ref().map(|stat| stat.ppid);
-        let start_ticks = stat.as_ref().map(|stat| stat.start_ticks);
         let process_start_time = self.start_time(stat.as_ref());
         let parent_start_time = ppid.filter(|ppid| *ppid != 0).and_then(|ppid| {
             self.start_time(read_stat(Path::new(&format!("/proc/{ppid}"))).as_ref())
@@ -112,7 +97,7 @@ impl Procfs {
                 u64::from_be_bytes(digest[..8].try_into().unwrap())
             )
         });
-        let process = Process {
+        Process {
             pid,
             ppid,
             name,
@@ -128,14 +113,7 @@ impl Procfs {
             detail_status: detail_status.into(),
             detail_error,
             ..Process::default()
-        };
-        if let Some(ticks) = start_ticks {
-            let mut cache = self.cache.lock().unwrap();
-            if cache.processes.len() < 4096 {
-                cache.processes.insert((pid, ticks), process.clone());
-            }
         }
-        process
     }
 
     fn start_time(&self, stat: Option<&Stat>) -> Option<f64> {
