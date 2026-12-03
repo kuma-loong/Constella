@@ -16,7 +16,7 @@ struct Device {
     columns: [Vec<Option<f64>>; 4],
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Acc {
     gpu: f64,
     mem: f64,
@@ -25,7 +25,7 @@ struct Acc {
     weight: i64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct HeatAcc {
     gpu_sum: f64,
     gpu_max: f64,
@@ -53,14 +53,25 @@ pub(super) fn load(
     width: i64,
     archived: &Range<f64>,
 ) -> rusqlite::Result<Value> {
-    let mut gpu_meta: HashMap<String, (Option<i64>, Option<String>)> = HashMap::new();
+    let mut gpu_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut devices: Vec<Device> = Vec::new();
+    let mut seen_device: Vec<bool> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
             "SELECT uuid, gpu_index, name FROM gpus WHERE node_id = ?",
         )?;
         let mut rows = stmt.query([node])?;
         while let Some(row) = rows.next()? {
-            gpu_meta.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+            let uuid: String = row.get(0)?;
+            let idx = devices.len();
+            gpu_to_idx.insert(uuid.clone(), idx);
+            devices.push(Device {
+                gpu_uuid: uuid,
+                gpu_index: row.get(1)?,
+                gpu_name: row.get(2)?,
+                columns: Default::default(),
+            });
+            seen_device.push(false);
         }
     }
 
@@ -68,50 +79,31 @@ pub(super) fn load(
     let first_hour = (end / 3600.).ceil() * 3600. - 12. * 3600.;
     let inline_heatmap = source == 20 && archived.is_empty() && *window.start() <= first_hour;
 
-    let mut times: Vec<i64> = Vec::new();
-    let mut devices: BTreeMap<String, Device> = BTreeMap::new();
+    let mut times: Vec<i64> = Vec::with_capacity(600);
     let mut current_bucket: Option<i64> = None;
-    let mut bucket_acc: HashMap<String, Acc> = HashMap::new();
-    let mut heat_acc: BTreeMap<(i64, String), HeatAcc> = BTreeMap::new();
+    let mut bucket_acc: Vec<Acc> = vec![Acc::default(); devices.len()];
+    let mut bucket_dirty = false;
+    let mut heat_acc: BTreeMap<(i64, usize), HeatAcc> = BTreeMap::new();
 
     let flush_bucket = |target_start: i64,
-                        acc_map: &mut HashMap<String, Acc>,
+                        acc_vec: &mut [Acc],
+                        dirty: &mut bool,
                         times: &mut Vec<i64>,
-                        devices: &mut BTreeMap<String, Device>,
-                        gpu_meta: &HashMap<String, (Option<i64>, Option<String>)>| {
-        if acc_map.is_empty() {
+                        devices: &mut [Device],
+                        seen: &mut [bool]| {
+        if !*dirty {
             return;
         }
-        let mut any_valid = false;
-        for acc in acc_map.values() {
-            if acc.weight > 0 {
-                any_valid = true;
-                break;
-            }
-        }
-        if !any_valid {
-            acc_map.clear();
-            return;
-        }
+        *dirty = false;
         times.push(target_start);
         let col_idx = times.len() - 1;
-        for (uuid, acc) in acc_map.drain() {
+        for (gidx, acc) in acc_vec.iter_mut().enumerate() {
             if acc.weight <= 0 {
                 continue;
             }
+            seen[gidx] = true;
             let w = acc.weight as f64;
-            let device = devices.entry(uuid.clone()).or_insert_with(|| {
-                let (gpu_index, gpu_name) = gpu_meta
-                    .get(&uuid)
-                    .cloned()
-                    .unwrap_or((None, None));
-                Device {
-                    gpu_uuid: uuid,
-                    gpu_index,
-                    gpu_name,
-                    columns: Default::default(),
-                }
-            });
+            let device = &mut devices[gidx];
             let vals = [
                 round_decimal(acc.gpu / w, 10.),
                 round_decimal(acc.mem / w, 10.),
@@ -122,6 +114,7 @@ pub(super) fn load(
                 column.resize(col_idx, None);
                 column.push(Some(val));
             }
+            *acc = Acc::default();
         }
     };
 
@@ -131,11 +124,28 @@ pub(super) fn load(
         let width_f = width as f64;
         while let Some(row) = rows.next()? {
             let bucket_start: f64 = row.get(0)?;
-            let uuid: String = row.get(1)?;
             let weight: i64 = row.get(2)?;
             if weight <= 0 {
                 continue;
             }
+            let uuid_ref = row.get_ref(1)?.as_str()?;
+            let gidx = match gpu_to_idx.get(uuid_ref) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = devices.len();
+                    let owned = uuid_ref.to_owned();
+                    gpu_to_idx.insert(owned.clone(), idx);
+                    devices.push(Device {
+                        gpu_uuid: owned,
+                        gpu_index: None,
+                        gpu_name: None,
+                        columns: Default::default(),
+                    });
+                    seen_device.push(false);
+                    bucket_acc.push(Acc::default());
+                    idx
+                }
+            };
             let avg_gpu: f64 = row.get(3)?;
             let avg_mem: f64 = row.get(4)?;
             let avg_power: f64 = row.get(5)?;
@@ -143,22 +153,30 @@ pub(super) fn load(
             let target_start = ((bucket_start / width_f) as i64) * width;
             if current_bucket != Some(target_start) {
                 if let Some(prev) = current_bucket {
-                    flush_bucket(prev, &mut bucket_acc, &mut times, &mut devices, &gpu_meta);
+                    flush_bucket(
+                        prev,
+                        &mut bucket_acc,
+                        &mut bucket_dirty,
+                        &mut times,
+                        &mut devices,
+                        &mut seen_device,
+                    );
                 }
                 current_bucket = Some(target_start);
             }
             let w = weight as f64;
-            let entry = bucket_acc.entry(uuid.clone()).or_default();
+            let entry = &mut bucket_acc[gidx];
             entry.gpu += avg_gpu * w;
             entry.mem += avg_mem * w;
             entry.power += avg_power * w;
             entry.temp += avg_temp * w;
             entry.weight += weight;
+            bucket_dirty = true;
 
             if inline_heatmap && bucket_start >= first_hour && bucket_start <= end {
                 let max_gpu: f64 = row.get(7)?;
                 let h_bucket = ((bucket_start / 3600.0) as i64) * 3600;
-                let h = heat_acc.entry((h_bucket, uuid)).or_default();
+                let h = heat_acc.entry((h_bucket, gidx)).or_default();
                 h.gpu_sum += avg_gpu * w;
                 if h.weight == 0 || max_gpu > h.gpu_max {
                     h.gpu_max = max_gpu;
@@ -178,25 +196,24 @@ pub(super) fn load(
         scan(STREAM_SQL, source, archived.end, end)?;
     }
     if let Some(prev) = current_bucket {
-        flush_bucket(prev, &mut bucket_acc, &mut times, &mut devices, &gpu_meta);
+        flush_bucket(
+            prev,
+            &mut bucket_acc,
+            &mut bucket_dirty,
+            &mut times,
+            &mut devices,
+            &mut seen_device,
+        );
     }
-
-    let mut series: Vec<_> = devices.into_values().collect();
-    for device in &mut series {
-        for column in &mut device.columns {
-            column.resize(times.len(), None);
-        }
-    }
-    series.sort_by_key(|d| (d.gpu_index.is_none(), d.gpu_index));
 
     let heatmap = if inline_heatmap {
-        let mut by_gpu: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for ((h_bucket, uuid), h) in heat_acc {
+        let mut by_gpu: Vec<Vec<Value>> = (0..devices.len()).map(|_| Vec::new()).collect();
+        for ((h_bucket, gidx), h) in heat_acc {
             if h.weight <= 0 {
                 continue;
             }
             let w = h.weight as f64;
-            by_gpu.entry(uuid).or_default().push(json!({
+            by_gpu[gidx].push(json!({
                 "bucket_start": h_bucket,
                 "avg_gpu_utilization": round_decimal(h.gpu_sum / w, 10.0),
                 "max_gpu_utilization": round_decimal(h.gpu_max, 10.0),
@@ -206,18 +223,24 @@ pub(super) fn load(
         }
         let mut heat_series: Vec<_> = by_gpu
             .into_iter()
-            .map(|(uuid, buckets)| {
-                let (gpu_index, gpu_name) = gpu_meta.get(&uuid).cloned().unwrap_or((None, None));
-                (gpu_index, json!({
-                    "gpu_uuid": uuid,
-                    "gpu_index": gpu_index,
-                    "gpu_name": gpu_name,
-                    "buckets": buckets,
-                }))
+            .enumerate()
+            .filter(|(_, buckets)| !buckets.is_empty())
+            .map(|(gidx, buckets)| {
+                let d = &devices[gidx];
+                (
+                    d.gpu_index,
+                    d.gpu_uuid.clone(),
+                    json!({
+                        "gpu_uuid": d.gpu_uuid,
+                        "gpu_index": d.gpu_index,
+                        "gpu_name": d.gpu_name,
+                        "buckets": buckets,
+                    }),
+                )
             })
             .collect();
-        heat_series.sort_by_key(|(idx, _)| (idx.is_none(), idx.unwrap_or(0)));
-        json!(heat_series.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
+        heat_series.sort_by(|a, b| (a.0.is_none(), a.0.unwrap_or(0), &a.1).cmp(&(b.0.is_none(), b.0.unwrap_or(0), &b.1)));
+        json!(heat_series.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>())
     } else {
         json!(grouped(
             conn,
@@ -229,6 +252,24 @@ pub(super) fn load(
             &(first_hour..first_hour),
         )?)
     };
+
+    let mut series: Vec<Device> = devices
+        .into_iter()
+        .zip(seen_device)
+        .filter_map(|(mut d, seen)| {
+            if !seen {
+                return None;
+            }
+            for column in &mut d.columns {
+                column.resize(times.len(), None);
+            }
+            Some(d)
+        })
+        .collect();
+    series.sort_by(|a, b| {
+        (a.gpu_index.is_none(), a.gpu_index, &a.gpu_uuid)
+            .cmp(&(b.gpu_index.is_none(), b.gpu_index, &b.gpu_uuid))
+    });
 
     Ok(
         json!({"enabled":true,"node_id":node,"generated_at":end,"range_start":window.start(),"range_end":end,"timezone":"Asia/Shanghai","bucket_seconds":width,"times":times,"series":series,"heatmap_bucket_seconds":3600,"heatmap":heatmap}),

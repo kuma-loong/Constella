@@ -17,25 +17,33 @@ const HISTORY_FIELDS = [
   "temperature_c",
 ] as const;
 
+const LIVE_GPM_KEYS = [
+  "nvidia.gpm.sm_active",
+  "nvidia.gpm.sm_occupancy",
+  "nvidia.gpm.tensor_active",
+  "nvidia.gpm.dram_bw_active",
+] as const;
+
 type GpmDelta = {
   s: string;
   at: number;
-  m?: Record<string, number>;
+  m?: Record<string, number> | (number | null)[];
   err?: string | null;
   inv?: string[];
 };
 
 type GpuDelta = {
-  u: number;
-  um: number;
-  mu: number;
-  mf: number;
-  mt: number;
-  mp: number;
-  pw: number;
-  pl: number;
-  pp: number;
-  t: number;
+  v?: [number, number, number, number, number, number, number, number, number, number];
+  u?: number;
+  um?: number;
+  mu?: number;
+  mf?: number;
+  mt?: number;
+  mp?: number;
+  pw?: number;
+  pl?: number;
+  pp?: number;
+  t?: number;
   cs?: number | null;
   cm?: number | null;
   ps?: string | null;
@@ -100,6 +108,19 @@ function pushRing(prev: number[] | undefined, value: number): number[] {
   return [...prev, value];
 }
 
+function decodeGpmMetrics(m: GpmDelta["m"]): Record<string, number> {
+  if (!m) return {};
+  if (Array.isArray(m)) {
+    const out: Record<string, number> = {};
+    for (let i = 0; i < LIVE_GPM_KEYS.length; i++) {
+      const val = m[i];
+      if (val != null) out[LIVE_GPM_KEYS[i]] = val;
+    }
+    return out;
+  }
+  return m;
+}
+
 function applyGpuDelta(prev: GpuInfo, delta: GpuDelta, procsChanged: boolean): GpuInfo {
   let performance: AcceleratorPerformance | null | undefined = prev.performance;
   if (delta.gpm) {
@@ -110,7 +131,7 @@ function applyGpuDelta(prev: GpuInfo, delta: GpuDelta, procsChanged: boolean): G
       sampled_at: delta.gpm.at,
       interval_ms: prevPerf?.interval_ms,
       supported_metrics: prevPerf?.supported_metrics,
-      metrics: delta.gpm.m ?? {},
+      metrics: decodeGpmMetrics(delta.gpm.m),
       error: delta.gpm.err ?? null,
       invalid_metrics: delta.gpm.inv ?? [],
     };
@@ -127,18 +148,19 @@ function applyGpuDelta(prev: GpuInfo, delta: GpuDelta, procsChanged: boolean): G
       runtime_seconds: delta.pm![i][1],
     }));
   }
+  const v = delta.v;
   return {
     ...prev,
-    utilization_gpu: delta.u,
-    utilization_mem: delta.um,
-    memory_used_mb: delta.mu,
-    memory_free_mb: delta.mf,
-    memory_total_mb: delta.mt,
-    memory_percent: delta.mp,
-    power_watts: delta.pw,
-    power_limit_watts: delta.pl,
-    power_percent: delta.pp,
-    temperature_c: delta.t,
+    utilization_gpu: v ? v[0] : (delta.u ?? prev.utilization_gpu),
+    utilization_mem: v ? v[1] : (delta.um ?? prev.utilization_mem),
+    memory_used_mb: v ? v[2] : (delta.mu ?? prev.memory_used_mb),
+    memory_free_mb: v ? v[3] : (delta.mf ?? prev.memory_free_mb),
+    memory_total_mb: v ? v[4] : (delta.mt ?? prev.memory_total_mb),
+    memory_percent: v ? v[5] : (delta.mp ?? prev.memory_percent),
+    power_watts: v ? v[6] : (delta.pw ?? prev.power_watts),
+    power_limit_watts: v ? v[7] : (delta.pl ?? prev.power_limit_watts),
+    power_percent: v ? v[8] : (delta.pp ?? prev.power_percent),
+    temperature_c: v ? v[9] : (delta.t ?? prev.temperature_c),
     clock_sm_mhz: delta.cs ?? null,
     clock_mem_mhz: delta.cm ?? null,
     pstate: delta.ps ?? null,

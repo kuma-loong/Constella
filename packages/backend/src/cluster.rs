@@ -932,16 +932,9 @@ struct NodePatch<'a> {
 
 #[derive(Serialize)]
 struct GpuDelta<'a> {
-    u: u32,
-    um: u32,
-    mu: u64,
-    mf: u64,
-    mt: u64,
-    mp: f64,
-    pw: f64,
-    pl: f64,
-    pp: f64,
-    t: u32,
+    /// Positional core telemetry:
+    /// [u, um, mu, mf, mt, mp, pw, pl, pp, t]
+    v: (u32, u32, u64, u64, u64, f64, f64, f64, f64, u32),
     #[serde(skip_serializing_if = "Option::is_none")]
     cs: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -973,8 +966,9 @@ const LIVE_GPM_KEYS: [&str; 4] = [
 struct GpmDelta<'a> {
     s: &'a str,
     at: f64,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    m: BTreeMap<&'static str, f64>,
+    /// Positional live GPM card metrics in LIVE_GPM_KEYS order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    m: Option<[Option<f64>; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     err: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -984,12 +978,13 @@ struct GpmDelta<'a> {
 impl<'a> GpuDelta<'a> {
     fn from_gpu(gpu: &'a Gpu, proc_mode: ProcDeltaMode) -> Self {
         let gpm = gpu.performance.as_ref().map(|perf| {
-            let mut m = BTreeMap::new();
-            for key in LIVE_GPM_KEYS {
-                if let Some(&val) = perf.metrics.get(key) {
-                    m.insert(key, val);
-                }
-            }
+            let vals = [
+                perf.metrics.get(LIVE_GPM_KEYS[0]).copied(),
+                perf.metrics.get(LIVE_GPM_KEYS[1]).copied(),
+                perf.metrics.get(LIVE_GPM_KEYS[2]).copied(),
+                perf.metrics.get(LIVE_GPM_KEYS[3]).copied(),
+            ];
+            let m = vals.iter().any(Option::is_some).then_some(vals);
             GpmDelta {
                 s: &perf.status,
                 at: perf.sampled_at,
@@ -1017,16 +1012,18 @@ impl<'a> GpuDelta<'a> {
             ),
         };
         Self {
-            u: gpu.utilization_gpu,
-            um: gpu.utilization_mem,
-            mu: gpu.memory_used_mb,
-            mf: gpu.memory_free_mb,
-            mt: gpu.memory_total_mb,
-            mp: memory_percent(gpu),
-            pw: gpu.power_watts,
-            pl: gpu.power_limit_watts,
-            pp: power_percent(gpu),
-            t: gpu.temperature_c,
+            v: (
+                gpu.utilization_gpu,
+                gpu.utilization_mem,
+                gpu.memory_used_mb,
+                gpu.memory_free_mb,
+                gpu.memory_total_mb,
+                memory_percent(gpu),
+                gpu.power_watts,
+                gpu.power_limit_watts,
+                power_percent(gpu),
+                gpu.temperature_c,
+            ),
             cs: gpu.clock_sm_mhz,
             cm: gpu.clock_mem_mhz,
             ps: gpu.pstate.as_deref(),
@@ -1154,7 +1151,7 @@ mod tests {
         let second = cluster.delta(settings, &mut state);
         let second_val: serde_json::Value = serde_json::from_slice(&second.json).unwrap();
         assert_eq!(second_val["delta"], true);
-        assert_eq!(second_val["nodes"][0]["gpus"][0]["u"], 85);
+        assert_eq!(second_val["nodes"][0]["gpus"][0]["v"][0], 85);
         assert!(second_val["nodes"][0].get("procs_changed").is_none());
         assert!(second_val["nodes"][0]["gpus"][0].get("p").is_none());
         assert!(second.json.len() < first.json.len());

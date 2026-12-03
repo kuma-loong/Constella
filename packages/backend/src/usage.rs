@@ -1,28 +1,37 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default)]
 pub struct CardUsage {
-    intervals: BTreeMap<(String, String), Vec<(f64, f64)>>,
+    intervals: HashMap<String, HashMap<String, Vec<(f64, f64)>>>,
 }
 
 impl CardUsage {
     pub fn add(&mut self, card: &str, model: &str, start: f64, end: f64) {
         if end > start {
-            self.intervals
-                .entry((card.to_owned(), model.to_owned()))
-                .or_default()
-                .push((start, end));
+            if let Some(by_model) = self.intervals.get_mut(card) {
+                if let Some(list) = by_model.get_mut(model) {
+                    list.push((start, end));
+                    return;
+                }
+                by_model.insert(model.to_owned(), vec![(start, end)]);
+                return;
+            }
+            let mut by_model = HashMap::new();
+            by_model.insert(model.to_owned(), vec![(start, end)]);
+            self.intervals.insert(card.to_owned(), by_model);
         }
     }
 
     pub fn totals(self) -> BTreeMap<String, f64> {
         let mut result = BTreeMap::new();
-        for ((_, model), intervals) in self.intervals {
-            let seconds = merge_intervals(intervals)
-                .into_iter()
-                .map(|(a, b)| b - a)
-                .sum::<f64>();
-            *result.entry(model).or_insert(0.0) += seconds;
+        for (_, by_model) in self.intervals {
+            for (model, intervals) in by_model {
+                let seconds = merge_intervals(intervals)
+                    .into_iter()
+                    .map(|(a, b)| b - a)
+                    .sum::<f64>();
+                *result.entry(model).or_insert(0.0) += seconds;
+            }
         }
         result
     }

@@ -177,6 +177,8 @@ fn initialize(path: &std::path::Path) -> Result<Connection, crate::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
+         PRAGMA wal_autocheckpoint=2000;
+         PRAGMA journal_size_limit=67108864;
          PRAGMA cache_size=-32000;
          PRAGMA mmap_size=268435456;
          PRAGMA temp_store=MEMORY;",

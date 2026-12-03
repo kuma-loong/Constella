@@ -183,15 +183,15 @@ const OVERVIEW_USAGE_SQL: &str =
 struct GpuMeta {
     model: String,
     index: Option<i64>,
-    card_prefix: Option<String>,
+    card: String,
 }
 
-fn load_gpu_meta(conn: &Connection) -> rusqlite::Result<HashMap<(String, String), GpuMeta>> {
+fn load_gpu_meta(conn: &Connection) -> rusqlite::Result<HashMap<String, HashMap<String, GpuMeta>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT node_id, uuid, name, gpu_index, device_type, card_id FROM gpus",
     )?;
     let mut rows = stmt.query([])?;
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, HashMap<String, GpuMeta>> = HashMap::new();
     while let Some(row) = rows.next()? {
         let node: String = row.get(0)?;
         let uuid: String = row.get(1)?;
@@ -201,18 +201,16 @@ fn load_gpu_meta(conn: &Connection) -> rusqlite::Result<HashMap<(String, String)
             .replace("NVIDIA ", "");
         let index: Option<i64> = row.get(3)?;
         let device_type: Option<String> = row.get(4)?;
-        let card_prefix = row
+        let card = row
             .get::<_, Option<String>>(5)?
             .filter(|_| device_type.as_deref() == Some("ascend"))
-            .map(|id| format!("{node}:ascend:{id}"));
-        map.insert(
-            (node, uuid),
-            GpuMeta {
-                model,
-                index,
-                card_prefix,
-            },
-        );
+            .map_or_else(
+                || format!("{node}:{uuid}"),
+                |id| format!("{node}:ascend:{id}"),
+            );
+        map.entry(node)
+            .or_default()
+            .insert(uuid, GpuMeta { model, index, card });
     }
     Ok(map)
 }
@@ -234,8 +232,16 @@ fn summarize(
     let mut owners = ownership::Rankings::default();
     let identity = bindings.map(|bindings| ownership::History::new(bindings, start));
     while let Some(row) = rows.next()? {
-        let node: String = row.get(1)?;
-        let uuid: String = row.get(11)?;
+        let row_first: f64 = row.get(12)?;
+        let row_last: f64 = row.get(13)?;
+        let first = row_first.max(start);
+        let clipped_last = row_last.min(end);
+        let seconds = clipped_last - first;
+        if seconds <= 0.0 && identity.is_none() {
+            continue;
+        }
+        let node_ref = row.get_ref(1)?.as_str()?;
+        let uuid_ref = row.get_ref(11)?.as_str()?;
         let user_opt = row
             .get::<_, Option<String>>(6)?
             .filter(|user| !user.is_empty());
@@ -243,7 +249,7 @@ fn summarize(
         let process_start: Option<f64> = row.get(4)?;
         let session_start: f64 = row.get(8)?;
         let key = crate::jobs::key(
-            &node,
+            node_ref,
             user_opt.as_deref().unwrap_or("unknown"),
             pid,
             row.get(3)?,
@@ -251,19 +257,17 @@ fn summarize(
             process_start,
             row.get(5)?,
         );
-        let (model, index, card) = match gpu_meta.get(&(node.clone(), uuid.clone())) {
-            Some(meta) => (
-                meta.model.clone(),
-                meta.index,
-                meta.card_prefix
-                    .clone()
-                    .unwrap_or_else(|| format!("{node}:{uuid}")),
+        let (model, index, card) = match gpu_meta.get(node_ref).and_then(|m| m.get(uuid_ref)) {
+            Some(meta) => (meta.model.clone(), meta.index, meta.card.clone()),
+            None => (
+                "unknown".into(),
+                None,
+                format!("{node_ref}:{uuid_ref}"),
             ),
-            None => ("unknown".into(), None, format!("{node}:{uuid}")),
         };
         let row = ownership::UsageRow {
             session: row.get(0)?,
-            node,
+            node: node_ref.to_owned(),
             pid,
             process_start,
             user: user_opt,
@@ -272,10 +276,10 @@ fn summarize(
             session_start,
             session_end: row.get(9)?,
             status: row.get(10)?,
-            uuid,
+            uuid: uuid_ref.to_owned(),
             index,
-            first: row.get(12)?,
-            last: row.get(13)?,
+            first: row_first,
+            last: row_last,
             memory: row.get(14)?,
             model,
             card,
@@ -286,9 +290,6 @@ fn summarize(
                 owners.add(&row, binding, first, last)
             });
         }
-        let first = row.first.max(start);
-        let clipped_last = row.last.min(end);
-        let seconds = clipped_last - first;
         if seconds <= 0.0 {
             continue;
         }

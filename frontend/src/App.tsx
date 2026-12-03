@@ -1,5 +1,6 @@
 import { renderAnalyticsIcons } from "./icons";
 import type { JSX } from "preact";
+import { lazy, Suspense } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { createAnalyticsController, type Route } from "./analytics";
 import type { AppExtension, AppRoute } from "./app-extension";
@@ -10,8 +11,12 @@ import { TelemetryNotice } from "./telemetry-health";
 import { NodeConnectionNotice } from "./NodeConnectionState";
 import { fetchJson, RequestError } from "./requests";
 import { Fabric, GpuGrid, Header, ProcessSection, Summary } from "./components";
-import { PerformancePage, type PerformanceNode } from "./performance";
+import type { PerformanceNode } from "./performance";
 import { discardInitialReads } from "./initial-reads";
+
+const PerformancePage = lazy(() =>
+  import("./performance").then(({ PerformancePage }) => ({ default: PerformancePage })),
+);
 import { applyDocumentTheme, readThemeMode } from "./theme";
 import type { ClusterSnapshot, LiveState, Settings, ThemeMode } from "./types";
 
@@ -364,7 +369,11 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
           {route.kind !== "performance" && route.kind !== "extension" && <Summary snapshot={snapshot} route={coreRoute(route)} selectedNode={selectedNode} />}
         </section>
 
-        {visitedPerformance.current && <PerformancePage initialNodes={performanceNodes} visible={route.kind === "performance"} />}
+        {visitedPerformance.current && (
+          <Suspense fallback={route.kind === "performance" ? <div class="empty-panel">Loading performance view…</div> : null}>
+            <PerformancePage initialNodes={performanceNodes} visible={route.kind === "performance"} />
+          </Suspense>
+        )}
 
         <section class="fabric-band" hidden={route.kind !== "overview"}>
           {route.kind === "overview" && (snapshot ? <Fabric snapshot={snapshot} /> : <div class="empty-panel">waiting for cluster fabric</div>)}

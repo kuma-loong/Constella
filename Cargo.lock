@@ -199,6 +199,7 @@ version = "0.1.5"
 dependencies = [
  "constella-protocol",
  "csv",
+ "flate2",
  "futures-util",
  "libc",
  "libloading",

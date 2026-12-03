@@ -497,9 +497,15 @@ async fn agent_ws(
     if !authorized(&headers, app.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.max_message_size(MAX_SAMPLE_BYTES)
+    let mut response = ws
+        .max_message_size(MAX_SAMPLE_BYTES)
         .max_frame_size(MAX_SAMPLE_BYTES)
-        .on_upgrade(move |socket| until_shutdown(app.clone(), receive_agent(socket, app)))
+        .on_upgrade(move |socket| until_shutdown(app.clone(), receive_agent(socket, app)));
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-constella-agent-encoding"),
+        header::HeaderValue::from_static("gzip"),
+    );
+    response
 }
 
 fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
@@ -599,10 +605,15 @@ async fn receive_agent(mut socket: WebSocket, app: Arc<App>) {
                     return;
                 }
                 message = socket.recv() => match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let (seq, sample) = match serde_json::from_str(&text) {
-                            Ok(AgentMessage::Sample { seq, sample }) => (seq, sample),
-                            Ok(AgentMessage::ControlResponse { id, response }) => {
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                        let parsed = match message {
+                            Some(Ok(Message::Text(text))) => serde_json::from_str::<AgentMessage>(&text).ok(),
+                            Some(Ok(Message::Binary(bytes))) => decode_agent_binary(&bytes).ok(),
+                            _ => None,
+                        };
+                        let (seq, sample) = match parsed {
+                            Some(AgentMessage::Sample { seq, sample }) => (seq, sample),
+                            Some(AgentMessage::ControlResponse { id, response }) => {
                                 if let Some(reply) = pending.remove(&id) {
                                     let _ = reply.send(response);
                                 }
@@ -640,6 +651,20 @@ async fn receive_agent(mut socket: WebSocket, app: Arc<App>) {
         }
     }
     app.cluster.disconnect(&node_id, connection);
+}
+
+fn decode_agent_binary(bytes: &[u8]) -> Result<AgentMessage, Error> {
+    use std::io::Read;
+    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return Err("expected gzip binary agent message".into());
+    }
+    let mut decoder = flate2::read::GzDecoder::new(bytes).take((MAX_SAMPLE_BYTES + 1) as u64);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw)?;
+    if raw.len() > MAX_SAMPLE_BYTES {
+        return Err("decompressed agent message exceeds limit".into());
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 async fn until_shutdown(app: Arc<App>, connection: impl Future<Output = ()>) {

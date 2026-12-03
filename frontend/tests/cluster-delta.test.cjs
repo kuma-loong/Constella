@@ -54,16 +54,16 @@ test("applyClusterMessage merges delta patches, updates 120-pt history ring, and
   let snap = applyClusterMessage(null, JSON.stringify(initial));
   assert.equal(snap.seq, 1);
 
-  // Delta with unchanged processes (omitted p and pm)
+  // Delta with compact positional tuple v + 4-element gpm array + unchanged processes
   const delta1 = {
     delta: true, ok: true, seq: 2, timestamp: 1001, totals: initial.totals,
     nodes: [{
       node_id: "n0", seq: 2, status: "online", sampled_at: 1001, received_at: 1001.01,
       elapsed_ms: 5, refresh_interval: 1, process_interval: 5, totals: initial.totals,
       gpus: [{
-        u: 75, um: 65, mu: 50000, mf: 31920, mt: 81920, mp: 61.0,
-        pw: 420, pl: 700, pp: 60.0, t: 62, cs: 1980, cm: 2619, ps: "P0",
-        gpm: { s: "available", at: 1001, m: { "nvidia.gpm.sm_active": 72.5 } },
+        v: [75, 65, 50000, 31920, 81920, 61.0, 420, 700, 60.0, 62],
+        cs: 1980, cm: 2619, ps: "P0",
+        gpm: { s: "available", at: 1001, m: [72.5, null, null, null] },
       }],
     }],
   };

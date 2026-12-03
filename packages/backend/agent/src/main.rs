@@ -107,18 +107,24 @@ async fn main() -> Result<(), Error> {
         let connect = async {
             let mut request = url.as_str().into_client_request()?;
             request.headers_mut().extend(headers.clone());
-            let (mut socket, _) = tokio::time::timeout(
+            let (mut socket, response) = tokio::time::timeout(
                 Duration::from_secs(10),
                 tokio_tungstenite::connect_async(request),
             )
             .await??;
-            send(&mut socket, &hello).await?;
+            let use_gzip = response
+                .headers()
+                .get("x-constella-agent-encoding")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+            send(&mut socket, &hello, false).await?;
             stream(
                 &mut socket,
                 &mut sampler,
                 &mut seq,
                 settings,
                 lookup_slot.clone(),
+                use_gzip,
             )
             .await
         };
@@ -193,6 +199,7 @@ async fn stream(
     seq: &mut u64,
     mut settings: Settings,
     lookup_slot: Arc<Semaphore>,
+    use_gzip: bool,
 ) -> Result<bool, Error> {
     let (control_tx, mut control_rx) = mpsc::channel(2);
     let mut tick = interval(settings);
@@ -201,7 +208,7 @@ async fn stream(
             _ = tick.tick() => {
                 *seq += 1;
                 let sample = Box::new(sampler.sample(settings).await);
-                send(socket, &AgentMessage::Sample { seq: *seq, sample }).await?;
+                send(socket, &AgentMessage::Sample { seq: *seq, sample }, use_gzip).await?;
             }
             message = socket.next() => match message.transpose()? {
                 Some(Message::Text(text)) => match serde_json::from_str(&text)? {
@@ -214,7 +221,7 @@ async fn stream(
                         }
                     }
                     ManagerMessage::Control { id, request: ControlRequest::Restart } => {
-                        send(socket, &AgentMessage::ControlResponse { id, response: ControlResponse::RestartAccepted }).await?;
+                        send(socket, &AgentMessage::ControlResponse { id, response: ControlResponse::RestartAccepted }, false).await?;
                         return Ok(true);
                     }
                     ManagerMessage::Control { id, request: ControlRequest::AccountLookup { username } } => {
@@ -232,7 +239,7 @@ async fn stream(
             },
             reply = control_rx.recv() => {
                 if let Some(reply) = reply {
-                    send(socket, &reply).await?;
+                    send(socket, &reply, false).await?;
                 }
             }
         }
@@ -245,16 +252,20 @@ fn interval(settings: Settings) -> tokio::time::Interval {
     tick
 }
 
-async fn send(socket: &mut Socket, message: &AgentMessage) -> Result<(), Error> {
+async fn send(socket: &mut Socket, message: &AgentMessage, compress: bool) -> Result<(), Error> {
+    use std::io::Write;
     let text = serde_json::to_string(message)?;
     if text.len() > MAX_SAMPLE_BYTES {
         return Err("sample exceeds the protocol message limit".into());
     }
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        socket.send(Message::Text(text.into())),
-    )
-    .await??;
+    let frame = if compress && text.len() >= 512 {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(text.as_bytes())?;
+        Message::Binary(encoder.finish()?.into())
+    } else {
+        Message::Text(text.into())
+    };
+    tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await??;
     Ok(())
 }
 
