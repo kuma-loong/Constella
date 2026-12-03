@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Icon } from "./ProfileIcon";
-import { fmtDuration, formatTime } from "../format";
+import { DISPLAY_TIME_ZONE, fmtDuration, formatTime } from "../format";
 import type { ClusterSnapshot } from "../types";
 import { LabApiError, labRequest } from "./api";
 import { ProfileJobDrawer } from "./ProfileJobDrawer";
@@ -8,9 +8,14 @@ import { ProfileTimeline } from "./ProfileTimeline";
 import { clockHour, dateLabel, hours, liveJobs, mergeLiveJobs, statusLabel, type Activity, type ActivityJob } from "./profile-data";
 import type { LabUser } from "./types";
 
+function defaultActivityDate() {
+  if (!matchMedia("(max-width:759px)").matches) return "";
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: DISPLAY_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+
 export function ProfilePage({ user, snapshot }: { user: LabUser; snapshot: ClusterSnapshot | null }) {
   const [period, setPeriod] = useState("7d");
-  const [date, setDate] = useState("");
+  const [date, setDate] = useState(defaultActivityDate);
   const [model, setModel] = useState("");
   const [status, setStatus] = useState("all");
   const [search, setSearch] = useState("");
@@ -42,17 +47,22 @@ export function ProfilePage({ user, snapshot }: { user: LabUser; snapshot: Clust
     setBusy(true); setError("");
     void labRequest<Activity>(`/api/lab/me/activity?${params}`, { signal: controller.signal }).then(value => {
       if (request === generation.current) setData(value);
-    }).catch(caught => { if (!controller.signal.aborted) setError(caught instanceof LabApiError && caught.status === 503 ? "Activity is temporarily unavailable. Please try again." : "Could not load your activity. Please try again."); })
+    }).catch(caught => {
+      if (controller.signal.aborted) return;
+      if (date && caught instanceof LabApiError && caught.message === "date_outside_period") {
+        setDate("");
+        return;
+      }
+      setError(caught instanceof LabApiError && caught.status === 503 ? "Activity is temporarily unavailable. Please try again." : "Could not load your activity. Please try again."); })
       .finally(() => { if (request === generation.current && !controller.signal.aborted) setBusy(false); });
     return () => controller.abort();
   }, [params, bindingKey, revision]);
   useEffect(() => {
     const media = matchMedia("(max-width:759px)");
-    let timer = 0;
-    const selectDay = () => { clearTimeout(timer); timer = window.setTimeout(() => { if (media.matches && !date && data?.enabled) setDate(data.days.at(-1)!.date); }, 120); };
-    selectDay(); media.addEventListener("change", selectDay);
-    return () => { clearTimeout(timer); media.removeEventListener("change", selectDay); };
-  }, [date, data?.days.at(-1)?.date]);
+    const selectDay = () => { if (media.matches) setDate(current => current || defaultActivityDate()); };
+    media.addEventListener("change", selectDay);
+    return () => media.removeEventListener("change", selectDay);
+  }, []);
 
   const live = useMemo(() => liveJobs(snapshot, user), [snapshot, user, revision]);
   const jobs = mergeLiveJobs(data?.enabled ? data.jobs.items : [], live, snapshot).filter(job => {
@@ -85,7 +95,7 @@ export function ProfilePage({ user, snapshot }: { user: LabUser; snapshot: Clust
   return <div class="profile-page">
     <header class="page-heading"><div><h2>Your activity</h2><p class="identity">{user.display_name || user.email}<span>·</span>{bound} connected {bound === 1 ? "account" : "accounts"}</p></div>
       <div class="heading-actions"><button class="quiet" onClick={() => { setStatus("running"); jobsHeading.current?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "instant" : "smooth", block: "start" }); }}><span class="dot" />{running} running<Icon name="arrow-down" /></button><a class="profile-button" href="/profile/settings"><Icon name="settings-2" />Account settings</a></div></header>
-    <div class="period-toolbar"><div class="period-field"><span class="field-label">Period</span><Choices label="Period" value={period} items={[["7d", "Last 7 days"], ["30d", "Last 30 days"]]} onChange={value => { setPeriod(value); setDate(""); }} /></div><div class="heading-actions"><p class="date-label">{ready ? `${dateLabel(data.days[0].date)} – ${dateLabel(data.days.at(-1)!.date)}` : ""}</p><button class="quiet" disabled={busy} onClick={() => setRevision(v => v + 1)} aria-label="Refresh activity"><Icon name="refresh-cw" /></button></div></div>
+    <div class="period-toolbar"><div class="period-field"><span class="field-label">Period</span><Choices label="Period" value={period} items={[["7d", "Last 7 days"], ["30d", "Last 30 days"]]} onChange={value => { setPeriod(value); setDate(defaultActivityDate()); }} /></div><div class="heading-actions"><p class="date-label">{ready ? `${dateLabel(data.days[0].date)} – ${dateLabel(data.days.at(-1)!.date)}` : ""}</p><button class="quiet" disabled={busy} onClick={() => setRevision(v => v + 1)} aria-label="Refresh activity"><Icon name="refresh-cw" /></button></div></div>
     {error && <div class="notice" role="alert"><strong>{error}</strong><button onClick={() => setRevision(v => v + 1)}>Retry</button></div>}
     {!data && busy && <div class="notice" role="status">Loading your activity…<div class="loading-skeleton"><span /><span /><span /></div></div>}
     {data && (!ready || data.availability === "unbound") && <div class="notice"><strong>{ready ? "Connect your node accounts" : "Activity history is unavailable"}</strong><p>{ready ? "Connect an account to see your GPU activity here. The first connection claims this node account’s recorded history." : "Live jobs are available below. Historical activity is not enabled for this workspace."}</p>{ready && <a class="profile-button" href="/profile/settings">Connect accounts</a>}</div>}

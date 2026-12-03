@@ -4,11 +4,13 @@ import { AdminNodes } from "./AdminNodes";
 import type { ClusterSnapshot } from "../types";
 import type { AuditEvent, LabBinding, LabRole, LabUser, LabUserStatus } from "./types";
 
-type AdminData = { users: LabUser[]; bindings: LabBinding[]; events: AuditEvent[] };
+type AdminData = { users: LabUser[]; bindings: LabBinding[] };
 
 export function AdminPage({ currentUser, onUserChange, snapshot }: { currentUser: LabUser; onUserChange: (user: LabUser) => void; snapshot: ClusterSnapshot | null }) {
   const [data, setData] = useState<AdminData | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [nodeRevision, setNodeRevision] = useState(0);
+  const [auditRevision, setAuditRevision] = useState(0);
   const [message, setMessage] = useState("");
   const [reassign, setReassign] = useState({ user_id: "", node_id: "", username: "", reason: "" });
   const [migration, setMigration] = useState({ user_id: "", pending_user_id: "", reason: "" });
@@ -19,13 +21,13 @@ export function AdminPage({ currentUser, onUserChange, snapshot }: { currentUser
 
   async function load() {
     setState("loading");
+    setAuditRevision(value => value + 1);
     try {
-      const [users, bindings, audit] = await Promise.all([
+      const [users, bindings] = await Promise.all([
         labRequest<{ users: LabUser[] }>("/api/lab/admin/users"),
         labRequest<{ bindings: LabBinding[] }>("/api/lab/admin/bindings"),
-        labRequest<{ events: AuditEvent[] }>("/api/lab/admin/audit-events?limit=100"),
       ]);
-      setData({ users: users.users, bindings: bindings.bindings, events: audit.events });
+      setData({ users: users.users, bindings: bindings.bindings });
       setState("ready");
     } catch (error) {
       setMessage(formatError(error));
@@ -97,18 +99,18 @@ export function AdminPage({ currentUser, onUserChange, snapshot }: { currentUser
     }
   }
 
-  if (state === "loading") return <div class="lab-empty lab-page-state">Loading users and audit records...</div>;
-  if (state === "error" || !data) return <div class="lab-empty lab-page-state"><p>{message || "Admin data is unavailable."}</p><button class="lab-button" type="button" onClick={() => void load()}>Retry</button></div>;
-
-  const activeUsers = data.users.filter((user) => user.status === "active");
-  const pendingUsers = data.users.filter((user) => user.status === "pending_identity_review");
+  const activeUsers = (data?.users ?? []).filter((user) => user.status === "active");
+  const pendingUsers = (data?.users ?? []).filter((user) => user.status === "pending_identity_review");
 
   return <div class="lab-stack">
-    <header class="lab-page-head"><div><p class="lab-eyebrow">Lab management</p><h2>People, access and agents</h2><p>Manage member access, node agents, and review security-sensitive changes.</p></div><button class="lab-button is-quiet" type="button" onClick={() => void load()}>Refresh</button></header>
+    <header class="lab-page-head"><div><p class="lab-eyebrow">Lab management</p><h2>People, access and agents</h2><p>Manage member access, node agents, and review security-sensitive changes.</p></div><button class="lab-button is-quiet" type="button" disabled={state === "loading"} onClick={() => { setNodeRevision(v => v + 1); void load(); }}>Refresh</button></header>
     {message ? <div class="lab-notice" role="status">{message}</div> : null}
 
-    <AdminNodes snapshot={snapshot} />
+    <AdminNodes snapshot={snapshot} revision={nodeRevision} />
 
+    {state === "loading" ? <div class="lab-empty lab-page-state">Loading users and bindings…</div>
+      : state === "error" || !data ? <div class="lab-empty lab-page-state"><button class="lab-button" type="button" onClick={() => void load()}>Retry</button></div>
+      : <>
     <section class="lab-panel" aria-labelledby="labUsersTitle">
       <div class="lab-panel-head"><div><h3 id="labUsersTitle">Users</h3><p>{activeUsers.length} active / {pendingUsers.length} pending review</p></div></div>
       <div class="lab-table-scroll"><table class="lab-table"><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Bindings</th><th>Last login</th><th>Action</th></tr></thead><tbody>
@@ -142,13 +144,29 @@ export function AdminPage({ currentUser, onUserChange, snapshot }: { currentUser
       </form> : <div class="lab-empty">No identities are waiting for review.</div>}
     </section>
 
-    <section class="lab-panel" aria-labelledby="auditTitle">
-      <div class="lab-panel-head"><div><h3 id="auditTitle">Audit events</h3><p>Newest 100 immutable application events.</p></div></div>
-      <div class="lab-table-scroll"><table class="lab-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th><th>Request</th></tr></thead><tbody>
-        {data.events.map((event) => <tr key={event.id}><td>{formatDate(event.occurred_at)}</td><td>{event.actor_email || "system"}</td><td><code>{event.action}</code></td><td>{event.target_type === "node" ? event.target_id || "node" : event.target_type}</td><td class="lab-details-cell">{formatDetails(event.details)}</td><td><code>{event.request_id.slice(0, 8)}</code></td></tr>)}
-      </tbody></table></div>
-    </section>
+
+    </>}
+    {auditRevision > 0 && <AuditEvents revision={auditRevision} />}
   </div>;
+}
+
+function AuditEvents({ revision }: { revision: number }) {
+  const [events, setEvents] = useState<AuditEvent[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    void labRequest<{ events: AuditEvent[] }>("/api/lab/admin/audit-events?limit=100", { signal: controller.signal })
+      .then(result => { if (!controller.signal.aborted) setEvents(result.events); })
+      .catch(caught => { if (!controller.signal.aborted) setError(formatError(caught)); });
+    return () => controller.abort();
+  }, [revision]);
+  return <section class="lab-panel" aria-labelledby="auditTitle">
+      <div class="lab-panel-head"><div><h3 id="auditTitle">Audit events</h3><p>Newest 100 immutable application events.</p></div></div>
+      {error ? <p role="alert">{error}</p> : !events ? <p role="status">Loading audit events…</p> : <div class="lab-table-scroll"><table class="lab-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th><th>Request</th></tr></thead><tbody>
+        {events.map((event) => <tr key={event.id}><td>{formatDate(event.occurred_at)}</td><td>{event.actor_email || "system"}</td><td><code>{event.action}</code></td><td>{event.target_type === "node" ? event.target_id || "node" : event.target_type}</td><td class="lab-details-cell">{formatDetails(event.details)}</td><td><code>{event.request_id.slice(0, 8)}</code></td></tr>)}
+      </tbody></table></div>}
+    </section>;
 }
 
 function UserRow({ user, onSave }: { user: LabUser; onSave: (user: LabUser, role: LabRole, status: LabUserStatus) => Promise<void> }) {

@@ -16,7 +16,7 @@ type ControlNode = {
 };
 type Restart = { instance: string | null; deadline: number; state: "sending" | "waiting" | "done" | "unconfirmed" | "failed" };
 
-export function AdminNodes({ snapshot }: { snapshot: ClusterSnapshot | null }) {
+export function AdminNodes({ snapshot, revision }: { snapshot: ClusterSnapshot | null; revision: number }) {
   const [nodes, setNodes] = useState<ControlNode[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -55,7 +55,7 @@ export function AdminNodes({ snapshot }: { snapshot: ClusterSnapshot | null }) {
     mounted.current = true;
     void load();
     return () => { mounted.current = false; request.current?.abort(); };
-  }, []);
+  }, [revision]);
   useEffect(() => {
     if (!waiting) return;
     const timer = window.setInterval(() => void load(), 2000);
