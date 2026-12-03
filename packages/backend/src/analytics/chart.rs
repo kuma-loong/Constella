@@ -16,20 +16,43 @@ struct Device {
     columns: [Vec<Option<f64>>; 4],
 }
 
+// Use the same compensated sum as SQLite SUM before rounding each displayed value.
+#[derive(Default, Clone, Copy)]
+struct Sum {
+    value: f64,
+    correction: f64,
+}
+
+impl Sum {
+    fn add(&mut self, value: f64) {
+        let next = self.value + value;
+        self.correction += if self.value.abs() > value.abs() {
+            (self.value - next) + value
+        } else {
+            (value - next) + self.value
+        };
+        self.value = next;
+    }
+
+    fn total(self) -> f64 {
+        self.value + self.correction
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Acc {
-    gpu: f64,
-    mem: f64,
-    power: f64,
-    temp: f64,
+    gpu: Sum,
+    mem: Sum,
+    power: Sum,
+    temp: Sum,
     weight: i64,
 }
 
 #[derive(Default, Clone, Copy)]
 struct HeatAcc {
-    gpu_sum: f64,
+    gpu_sum: Sum,
     gpu_max: f64,
-    mem_sum: f64,
+    mem_sum: Sum,
     weight: i64,
 }
 
@@ -37,13 +60,13 @@ const STREAM_SQL: &str =
     "SELECT bucket_start, gpu_uuid, sample_count, avg_gpu_utilization, avg_memory_used_mb,
             avg_power_watts, avg_temperature_c, max_gpu_utilization
      FROM gpu_metric_rollups
-     WHERE bucket_seconds = ?1 AND node_id = ?2 AND bucket_start >= ?3 AND bucket_start <= ?4";
+     WHERE bucket_seconds = ?1 AND node_id = ?2 AND bucket_start >= ?3 AND bucket_start <= ?4 ORDER BY bucket_start";
 
 const STREAM_HALF_OPEN_SQL: &str =
     "SELECT bucket_start, gpu_uuid, sample_count, avg_gpu_utilization, avg_memory_used_mb,
             avg_power_watts, avg_temperature_c, max_gpu_utilization
      FROM gpu_metric_rollups
-     WHERE bucket_seconds = ?1 AND node_id = ?2 AND bucket_start >= ?3 AND bucket_start < ?4";
+     WHERE bucket_seconds = ?1 AND node_id = ?2 AND bucket_start >= ?3 AND bucket_start < ?4 ORDER BY bucket_start";
 
 pub(super) fn load(
     conn: &Connection,
@@ -105,10 +128,10 @@ pub(super) fn load(
             let w = acc.weight as f64;
             let device = &mut devices[gidx];
             let vals = [
-                round_decimal(acc.gpu / w, 10.),
-                round_decimal(acc.mem / w, 10.),
-                round_decimal(acc.power / w, 10.),
-                round_decimal(acc.temp / w, 10.),
+                round_decimal(acc.gpu.total() / w, 10.),
+                round_decimal(acc.mem.total() / w, 10.),
+                round_decimal(acc.power.total() / w, 10.),
+                round_decimal(acc.temp.total() / w, 10.),
             ];
             for (column, val) in device.columns.iter_mut().zip(vals) {
                 column.resize(col_idx, None);
@@ -166,10 +189,10 @@ pub(super) fn load(
             }
             let w = weight as f64;
             let entry = &mut bucket_acc[gidx];
-            entry.gpu += avg_gpu * w;
-            entry.mem += avg_mem * w;
-            entry.power += avg_power * w;
-            entry.temp += avg_temp * w;
+            entry.gpu.add(avg_gpu * w);
+            entry.mem.add(avg_mem * w);
+            entry.power.add(avg_power * w);
+            entry.temp.add(avg_temp * w);
             entry.weight += weight;
             bucket_dirty = true;
 
@@ -177,11 +200,11 @@ pub(super) fn load(
                 let max_gpu: f64 = row.get(7)?;
                 let h_bucket = ((bucket_start / 3600.0) as i64) * 3600;
                 let h = heat_acc.entry((h_bucket, gidx)).or_default();
-                h.gpu_sum += avg_gpu * w;
+                h.gpu_sum.add(avg_gpu * w);
                 if h.weight == 0 || max_gpu > h.gpu_max {
                     h.gpu_max = max_gpu;
                 }
-                h.mem_sum += avg_mem * w;
+                h.mem_sum.add(avg_mem * w);
                 h.weight += weight;
             }
         }
@@ -215,9 +238,9 @@ pub(super) fn load(
             let w = h.weight as f64;
             by_gpu[gidx].push(json!({
                 "bucket_start": h_bucket,
-                "avg_gpu_utilization": round_decimal(h.gpu_sum / w, 10.0),
+                "avg_gpu_utilization": round_decimal(h.gpu_sum.total() / w, 10.0),
                 "max_gpu_utilization": round_decimal(h.gpu_max, 10.0),
-                "avg_memory_used_mb": round_decimal(h.mem_sum / w, 10.0),
+                "avg_memory_used_mb": round_decimal(h.mem_sum.total() / w, 10.0),
                 "sample_count": h.weight,
             }));
         }
