@@ -15,7 +15,7 @@ export default defineConfig({
       transformIndexHtml: {
         order: "post",
         handler(html, ctx) {
-          const modules: Record<string, string> = { ProfilePage: "profile", AccountPage: "account", AdminPage: "admin" };
+          const modules: Record<string, string> = { PerformanceChart: "performance", ProfilePage: "profile", AccountPage: "account", AdminPage: "admin" };
           for (const chunk of Object.values(ctx.bundle ?? {})) {
             if (chunk.type === "chunk" && chunk.isDynamicEntry && modules[chunk.name]) {
               html = html.replace("</head>", `<meta name="constella-module-${modules[chunk.name]}" content="/${chunk.fileName}"></head>`);

@@ -46,7 +46,7 @@ impl Page {
             "/jobs" if req.uri().query().is_none() => {
                 Self::new(None, &["/api/highres/jobs?limit=80"])
             }
-            "/performance" => Self::new(None, &[]),
+            "/performance" => Self::new(Some("performance"), &[]),
             "/management" | "/admin" if role == "admin" => Self::new(
                 Some("admin"),
                 &[

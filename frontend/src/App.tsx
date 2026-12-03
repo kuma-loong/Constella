@@ -1,6 +1,5 @@
 import { renderAnalyticsIcons } from "./icons";
 import type { JSX } from "preact";
-import { lazy, Suspense } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { createAnalyticsController, type Route } from "./analytics";
 import type { AppExtension, AppRoute } from "./app-extension";
@@ -11,12 +10,9 @@ import { TelemetryNotice } from "./telemetry-health";
 import { NodeConnectionNotice } from "./NodeConnectionState";
 import { fetchJson, RequestError } from "./requests";
 import { Fabric, GpuGrid, Header, ProcessSection, Summary } from "./components";
-import type { PerformanceNode } from "./performance";
+import { PerformancePage, type PerformanceNode } from "./performance";
 import { discardInitialReads } from "./initial-reads";
 
-const PerformancePage = lazy(() =>
-  import("./performance").then(({ PerformancePage }) => ({ default: PerformancePage })),
-);
 import { applyDocumentTheme, readThemeMode } from "./theme";
 import type { ClusterSnapshot, LiveState, Settings, ThemeMode } from "./types";
 
@@ -24,6 +20,21 @@ type AnalyticsController = ReturnType<typeof createAnalyticsController>;
 
 const DEFAULT_REFRESH_INTERVALS = [0.5, 1, 2, 5];
 const COLLAPSE_STORAGE_KEY = "constella.collapsed";
+
+function warmRouteModule(event: Event) {
+  const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+  if (!link || link.origin !== location.origin) return;
+  const routes: Record<string, string> = { "/performance": "performance", "/management": "admin", "/profile": "profile", "/profile/settings": "account" };
+  const name = routes[link.pathname];
+  if (!name) return;
+  const hint = document.querySelector<HTMLMetaElement>(`meta[name="constella-module-${name}"]`);
+  if (!hint) return;
+  const preload = document.createElement("link");
+  preload.rel = "modulepreload";
+  preload.crossOrigin = "anonymous";
+  preload.href = hint.content;
+  hint.replaceWith(preload);
+}
 
 export default function App({ extension, initialSettings, initialNodes, chartView = false }: { extension?: AppExtension; initialSettings?: Settings; initialNodes?: PerformanceNode[]; chartView?: boolean }) {
   const [snapshot, setSnapshot] = useState<ClusterSnapshot | null>(null);
@@ -339,7 +350,7 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
   }
 
   return (
-    <div onClick={handleAppClick} onChange={handleAppChange} onKeyDown={handleAppKeyDown} onSubmit={handleAppSubmit}>
+    <div onPointerOver={warmRouteModule} onFocusIn={warmRouteModule} onPointerDown={warmRouteModule} onClick={handleAppClick} onChange={handleAppChange} onKeyDown={handleAppKeyDown} onSubmit={handleAppSubmit}>
       <Header
         snapshot={snapshot}
         route={route}
@@ -370,9 +381,7 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
         </section>
 
         {visitedPerformance.current && (
-          <Suspense fallback={route.kind === "performance" ? <div class="empty-panel">Loading performance view…</div> : null}>
-            <PerformancePage initialNodes={performanceNodes} visible={route.kind === "performance"} />
-          </Suspense>
+          <PerformancePage initialNodes={performanceNodes} visible={route.kind === "performance"} />
         )}
 
         <section class="fabric-band" hidden={route.kind !== "overview"}>
