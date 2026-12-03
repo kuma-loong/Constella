@@ -6,8 +6,8 @@ use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 
@@ -31,6 +31,7 @@ struct Stats {
 }
 
 const ACTIVE_READERS: usize = 4;
+const MAX_WRITE_BATCH: usize = 32;
 
 pub struct Database {
     path: PathBuf,
@@ -39,6 +40,7 @@ pub struct Database {
     stats: Arc<Stats>,
     readers: Arc<Semaphore>,
     read_admission: Arc<Semaphore>,
+    reader_pool: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl Database {
@@ -65,6 +67,7 @@ impl Database {
             stats,
             readers: Arc::new(Semaphore::new(ACTIVE_READERS)),
             read_admission: Arc::new(Semaphore::new(2 * ACTIVE_READERS)),
+            reader_pool: Arc::new(Mutex::new(Vec::with_capacity(ACTIVE_READERS))),
         })
     }
 
@@ -108,14 +111,39 @@ impl Database {
         let admitted = self.read_admission.clone().try_acquire_owned()?;
         let slot = self.readers.clone().acquire_owned().await?;
         let path = self.path.clone();
+        let pool = self.reader_pool.clone();
         Ok(tokio::task::spawn_blocking(move || {
             let _permits = (admitted, slot);
-            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            conn.busy_timeout(Duration::from_secs(3))?;
-            read(&conn)
+            let conn = match pool.lock().unwrap().pop() {
+                Some(conn) => conn,
+                None => open_reader(&path)?,
+            };
+            let result = read(&conn);
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            if conn.is_autocommit() {
+                let mut guard = pool.lock().unwrap();
+                if guard.len() < ACTIVE_READERS {
+                    guard.push(conn);
+                }
+            }
+            result
         })
         .await??)
     }
+}
+
+fn open_reader(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    conn.execute_batch(
+        "PRAGMA query_only=ON;
+         PRAGMA cache_size=-16000;
+         PRAGMA mmap_size=1073741824;
+         PRAGMA temp_store=MEMORY;",
+    )?;
+    Ok(conn)
 }
 
 impl Drop for Database {
@@ -146,7 +174,13 @@ fn initialize(path: &std::path::Path) -> Result<Connection, crate::Error> {
     }
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(3))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-32000;
+         PRAGMA mmap_size=268435456;
+         PRAGMA temp_store=MEMORY;",
+    )?;
     {
         let tx = conn.transaction()?;
         tx.execute_batch(include_str!("sql/schema.sql"))?;
@@ -211,8 +245,16 @@ fn write_loop(
         loop {
             tokio::select! {
                 message = receiver.recv() => {
-                    let Some(ingest) = message else { break };
-                    commit(&mut conn, &ingest, gpm.as_deref(), &mut raw, &stats);
+                    let Some(first) = message else { break };
+                    let mut batch = Vec::with_capacity(MAX_WRITE_BATCH);
+                    batch.push(first);
+                    while batch.len() < MAX_WRITE_BATCH {
+                        match receiver.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    commit_batch(&mut conn, &batch, gpm.as_deref(), &mut raw, &stats);
                 }
                 _ = &mut tick => {
                     let wait = match archive.maintain(&mut conn, unix_time()) {
@@ -255,6 +297,72 @@ impl RawSnapshots {
     }
 }
 
+fn commit_batch(
+    conn: &mut Connection,
+    batch: &[Ingest],
+    gpm: Option<&str>,
+    raw: &mut RawSnapshots,
+    stats: &Stats,
+) {
+    if batch.len() == 1 {
+        commit(conn, &batch[0], gpm, raw, stats);
+        return;
+    }
+    match write_batch(conn, batch, gpm, raw) {
+        Ok((written_count, latest_sampled_at)) => {
+            if written_count > 0 {
+                stats.written.fetch_add(written_count, Relaxed);
+                if let Some(sampled_at) = latest_sampled_at {
+                    let lag = ((unix_time() - sampled_at) * 1_000_000.0).max(0.0);
+                    stats.last_commit_lag_micros.store(lag as u64, Relaxed);
+                }
+            }
+            stats.healthy.store(true, Relaxed);
+        }
+        Err(_) => {
+            // Fall back to per-sample commits so one bad sample cannot drop others.
+            for ingest in batch {
+                commit(conn, ingest, gpm, raw, stats);
+            }
+        }
+    }
+}
+
+fn write_batch(
+    conn: &mut Connection,
+    batch: &[Ingest],
+    gpm: Option<&str>,
+    raw: &mut RawSnapshots,
+) -> rusqlite::Result<(u64, Option<f64>)> {
+    let tx = conn.transaction()?;
+    let mut written_count = 0u64;
+    let mut latest_sampled_at: Option<f64> = None;
+    let mut raw_updates: Vec<(String, f64)> = Vec::new();
+    for ingest in batch {
+        let write_raw = raw.due(ingest)
+            && !raw_updates
+                .iter()
+                .rev()
+                .find(|(id, _)| id == &ingest.node_id)
+                .is_some_and(|(_, at)| ingest.sample.sampled_at - at < raw.interval);
+        if write_sample_in_tx(&tx, ingest, gpm, write_raw)? {
+            written_count += 1;
+            latest_sampled_at = Some(
+                latest_sampled_at
+                    .map_or(ingest.sample.sampled_at, |prev| prev.max(ingest.sample.sampled_at)),
+            );
+            if write_raw {
+                raw_updates.push((ingest.node_id.clone(), ingest.sample.sampled_at));
+            }
+        }
+    }
+    tx.commit()?;
+    for (node_id, at) in raw_updates {
+        raw.last.insert(node_id, at);
+    }
+    Ok((written_count, latest_sampled_at))
+}
+
 fn commit(
     conn: &mut Connection,
     ingest: &Ingest,
@@ -271,7 +379,7 @@ fn commit(
                         .insert(ingest.node_id.clone(), ingest.sample.sampled_at);
                 }
                 stats.written.fetch_add(1, Relaxed);
-                let lag = (unix_time() - ingest.sample.sampled_at) * 1_000_000.0;
+                let lag = ((unix_time() - ingest.sample.sampled_at) * 1_000_000.0).max(0.0);
                 stats.last_commit_lag_micros.store(lag as u64, Relaxed);
             }
             stats.healthy.store(true, Relaxed);
@@ -291,6 +399,19 @@ fn write_sample(
     write_raw: bool,
 ) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
+    let written = write_sample_in_tx(&tx, ingest, gpm, write_raw)?;
+    if written {
+        tx.commit()?;
+    }
+    Ok(written)
+}
+
+fn write_sample_in_tx(
+    tx: &Transaction<'_>,
+    ingest: &Ingest,
+    gpm: Option<&str>,
+    write_raw: bool,
+) -> rusqlite::Result<bool> {
     let sample = &ingest.sample;
     let node = &ingest.node_id;
     let at = sample.sampled_at;
@@ -429,8 +550,7 @@ fn write_sample(
         )?
         .execute(params![at, node, payload])?;
     }
-    archive::revisit(&tx, at, unix_time())?;
-    tx.commit()?;
+    archive::revisit(tx, at, unix_time())?;
     Ok(true)
 }
 
