@@ -249,6 +249,6 @@ export function applyClusterMessage(
     timestamp: parsed.timestamp,
     totals: parsed.totals,
     nodes,
-    history: previous.history,
+    history: changed ? Object.assign({}, ...nodes.map(node => node.history)) : previous.history,
   };
 }

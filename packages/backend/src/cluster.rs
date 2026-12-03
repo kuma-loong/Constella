@@ -416,9 +416,8 @@ impl Cluster {
             }),
             history: BTreeMap::new(),
         });
-        if node.hostname != hostname || node.agent_version != agent_version {
-            node.static_rev = node.static_rev.wrapping_add(1);
-        }
+        // A reconnect starts a new sequence, even when the hardware is unchanged.
+        node.static_rev = node.static_rev.wrapping_add(1);
         node.hostname = hostname;
         node.agent_version = agent_version;
         node.connection = Some(connection);
@@ -586,13 +585,14 @@ impl Cluster {
                 })
                 .collect();
             let totals = cluster_totals(&payloads);
+            let history = cluster_history(&payloads);
             let json = serde_json::to_vec(&Snapshot {
                 ok: totals.online_node_count != 0,
                 seq,
                 timestamp: unix_time(),
                 nodes: payloads,
                 totals,
-                history: BTreeMap::new(),
+                history,
             })
             .expect("cluster response is serializable");
             state.initialized = true;
@@ -618,7 +618,10 @@ impl Cluster {
                 online_gpus.extend(node.sample.gpus.iter().map(|gpu| (id.as_str(), gpu)));
             }
             let prev = state.nodes.get(id);
-            let needs_full = prev.is_none_or(|p| p.static_rev != node.static_rev);
+            let needs_full = prev.is_none_or(|p| {
+                p.static_rev != node.static_rev || (p.seq != node.seq
+                    && p.seq.and_then(|seq| seq.checked_add(1)) != node.seq)
+            });
             if needs_full {
                 delta_nodes.push(DeltaNode::Full(node.output(id, settings, status)));
             } else {
@@ -731,14 +734,7 @@ impl Cluster {
                     .flat_map(|node| node.gpus.iter().map(|gpu| (gpu.node_id, gpu.gpu))),
             ),
         };
-        let history = payloads
-            .iter()
-            .flat_map(|node| {
-                node.history
-                    .iter()
-                    .map(|(id, series)| (id.as_str(), series))
-            })
-            .collect();
+        let history = cluster_history(&payloads);
         let json = serde_json::to_vec(&Snapshot {
             ok: totals.online_node_count != 0,
             seq,
@@ -799,6 +795,10 @@ fn make_payload(seq: u64, json: Vec<u8>) -> ClusterPayload {
         text,
         compressed: Arc::default(),
     }
+}
+
+fn cluster_history<'a>(nodes: &[NodeOutput<'a>]) -> BTreeMap<&'a str, &'a Series> {
+    nodes.iter().flat_map(|node| node.history.iter().map(|(id, series)| (id.as_str(), series))).collect()
 }
 
 fn cluster_totals(payloads: &[NodeOutput<'_>]) -> ClusterTotals {
@@ -1164,6 +1164,12 @@ mod tests {
         assert!(third_val["nodes"][0].get("procs_changed").is_none());
         assert!(third_val["nodes"][0]["gpus"][0].get("p").is_none());
         assert_eq!(third_val["nodes"][0]["gpus"][0]["pm"][0][0], 20000);
+        cluster.ingest("node", 1, 4, make_sample(40, 10000, 13.0)).unwrap();
+        cluster.ingest("node", 1, 5, make_sample(50, 10000, 14.0)).unwrap();
+        let skipped: serde_json::Value = serde_json::from_slice(&cluster.delta(settings, &mut state).json).unwrap();
+        assert_eq!(skipped["nodes"][0]["history"]["node:GPU-0"]["gpu"], serde_json::json!([20.0,85.0,90.0,40.0,50.0]));
+        assert_eq!(first_val["history"], first_val["nodes"][0]["history"]);
+
     }
 
     fn status(payload: &ClusterPayload) -> String {

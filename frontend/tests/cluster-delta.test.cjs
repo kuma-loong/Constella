@@ -68,6 +68,7 @@ test("applyClusterMessage merges delta patches, updates 120-pt history ring, and
     }],
   };
   const snap2 = applyClusterMessage(snap, JSON.stringify(delta1));
+  assert.deepEqual(snap2.history, snap2.nodes[0].history);
   assert.equal(snap2.nodes[0].gpus[0].utilization_gpu, 75);
   assert.equal(snap2.nodes[0].gpus[0].name, "NVIDIA H100");
   assert.equal(snap2.nodes[0].gpus[0].processes, snap.nodes[0].gpus[0].processes); // preserved by reference!
