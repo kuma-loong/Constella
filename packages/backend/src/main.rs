@@ -114,7 +114,7 @@ async fn main() -> Result<(), Error> {
     let bind = env::var("CONSTELLA_BIND").unwrap_or_else(|_| "127.0.0.1:8875".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     let capacity: usize = env::var("CONSTELLA_DB_QUEUE_SIZE")
-        .unwrap_or_else(|_| "128".into())
+        .unwrap_or_else(|_| "1024".into())
         .parse()?;
     if !(1..=16_384).contains(&capacity) {
         return Err("CONSTELLA_DB_QUEUE_SIZE must be between 1 and 16384".into());
@@ -225,6 +225,37 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
+pub(crate) fn json_bytes_response(raw: Vec<u8>, headers: &HeaderMap) -> Response {
+    use std::io::Write;
+    let gzip = accepts_gzip(headers) && raw.len() >= 1024;
+    let body = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        if encoder.write_all(&raw).is_ok()
+            && let Ok(compressed) = encoder.finish()
+        {
+            compressed
+        } else {
+            return ([(header::CONTENT_TYPE, "application/json")], raw).into_response();
+        }
+    } else {
+        raw
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        body,
+    )
+        .into_response();
+    if gzip {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
+}
+
 async fn static_headers(uri: axum::http::Uri, mut response: Response) -> Response {
     let asset = uri
         .path()
@@ -261,11 +292,25 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(health)
 }
 
-async fn snapshot(State(app): State<Arc<App>>) -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/json")],
-        app.cluster.snapshot(app.settings.borrow().effective()).json,
+async fn snapshot(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let payload = app.cluster.snapshot(app.settings.borrow().effective());
+    let gzip = accepts_gzip(&headers) && payload.json.len() >= 1024;
+    let body = if gzip { payload.gzip() } else { payload.json };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::VARY, "Accept-Encoding"),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        body,
     )
+        .into_response();
+    if gzip {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
 }
 
 fn settings_json(settings: Settings) -> Json<Value> {
@@ -309,6 +354,7 @@ async fn update_settings(
 #[derive(Deserialize)]
 struct ClusterStreamOptions {
     encoding: Option<String>,
+    mode: Option<String>,
 }
 
 async fn cluster_ws(
@@ -327,6 +373,7 @@ async fn cluster_ws(
                     app,
                     session.map(|Extension(user)| user),
                     options.encoding.as_deref() == Some("gzip"),
+                    options.mode.as_deref() == Some("delta"),
                 ),
             )
         })
@@ -374,6 +421,7 @@ async fn publish_cluster(
     app: Arc<App>,
     session: Option<lab::Session>,
     gzip: bool,
+    delta: bool,
 ) {
     const HEARTBEAT: Duration = Duration::from_secs(5);
     let session_end = session_close(session, app.clone());
@@ -381,7 +429,12 @@ async fn publish_cluster(
     let mut settings_rx = app.settings.subscribe();
     let mut settings = settings_rx.borrow_and_update().effective();
     let period = Duration::from_secs_f64(settings.refresh_interval);
-    let initial = app.cluster.snapshot(settings);
+    let mut delta_state = cluster::DeltaState::default();
+    let initial = if delta {
+        app.cluster.delta(settings, &mut delta_state)
+    } else {
+        app.cluster.snapshot(settings)
+    };
     let initial_seq = initial.seq;
     if !send_snapshot(&mut socket, initial, gzip).await {
         return;
@@ -400,7 +453,11 @@ async fn publish_cluster(
                 if previous == seq && sent_settings == settings && sent.elapsed() < HEARTBEAT {
                     continue;
                 }
-                let payload = app.cluster.snapshot(settings);
+                let payload = if delta {
+                    app.cluster.delta(settings, &mut delta_state)
+                } else {
+                    app.cluster.snapshot(settings)
+                };
                 last_sent = (payload.seq, settings, Instant::now());
                 if !send_snapshot(&mut socket, payload, gzip).await {
                     return;

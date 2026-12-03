@@ -134,6 +134,9 @@ struct Node {
     received_at: f64,
     last_seen: Instant,
     seq: Option<u64>,
+    static_rev: u64,
+    proc_rev: u64,
+    proc_static_rev: u64,
     sample: Arc<Sample>,
     history: BTreeMap<String, Series>,
 }
@@ -404,12 +407,18 @@ impl Cluster {
             received_at: 0.0,
             last_seen: Instant::now(),
             seq: None,
+            static_rev: 1,
+            proc_rev: 1,
+            proc_static_rev: 1,
             sample: Arc::new(Sample {
                 source: "agent".into(),
                 ..Sample::default()
             }),
             history: BTreeMap::new(),
         });
+        if node.hostname != hostname || node.agent_version != agent_version {
+            node.static_rev = node.static_rev.wrapping_add(1);
+        }
         node.hostname = hostname;
         node.agent_version = agent_version;
         node.connection = Some(connection);
@@ -456,6 +465,33 @@ impl Cluster {
             } else {
                 node.history.remove(&id);
             }
+        }
+        let static_changed = !same_static_layout(&node.sample, &sample);
+        let proc_static_changed = static_changed
+            || node
+                .sample
+                .gpus
+                .iter()
+                .zip(sample.gpus.iter())
+                .any(|(old, new)| {
+                    old.other_users != new.other_users
+                        || !same_process_identities(&old.processes, &new.processes)
+                });
+        let procs_changed = proc_static_changed
+            || node
+                .sample
+                .gpus
+                .iter()
+                .zip(sample.gpus.iter())
+                .any(|(old, new)| old.processes != new.processes);
+        if static_changed {
+            node.static_rev = node.static_rev.wrapping_add(1);
+        }
+        if proc_static_changed {
+            node.proc_static_rev = node.proc_static_rev.wrapping_add(1);
+        }
+        if procs_changed {
+            node.proc_rev = node.proc_rev.wrapping_add(1);
         }
         let sample = Arc::new(sample);
         node.sample = sample.clone();
@@ -523,6 +559,134 @@ impl Cluster {
         self.snapshot_at(settings, Instant::now())
     }
 
+    pub fn delta(&self, settings: Settings, state: &mut DeltaState) -> ClusterPayload {
+        self.delta_at(settings, Instant::now(), state)
+    }
+
+    fn delta_at(&self, settings: Settings, now: Instant, state: &mut DeltaState) -> ClusterPayload {
+        let nodes = self.nodes.lock().unwrap();
+        let seq = self.sequence();
+        if !state.initialized || nodes.len() < state.nodes.len() {
+            let mut next_nodes = BTreeMap::new();
+            let payloads: Vec<_> = nodes
+                .iter()
+                .map(|(id, node)| {
+                    let (status, _) = node.status_at(settings, now);
+                    next_nodes.insert(
+                        id.clone(),
+                        DeltaNodeState {
+                            seq: node.seq,
+                            status,
+                            static_rev: node.static_rev,
+                            proc_rev: node.proc_rev,
+                            proc_static_rev: node.proc_static_rev,
+                        },
+                    );
+                    node.output(id, settings, status)
+                })
+                .collect();
+            let totals = cluster_totals(&payloads);
+            let json = serde_json::to_vec(&Snapshot {
+                ok: totals.online_node_count != 0,
+                seq,
+                timestamp: unix_time(),
+                nodes: payloads,
+                totals,
+                history: BTreeMap::new(),
+            })
+            .expect("cluster response is serializable");
+            state.initialized = true;
+            state.settings = Some(settings);
+            state.nodes = next_nodes;
+            return make_payload(seq, json);
+        }
+        let settings_changed = state.settings != Some(settings);
+        let mut online = 0usize;
+        let mut stale = 0usize;
+        let mut offline = 0usize;
+        let mut online_gpus = Vec::new();
+        let mut delta_nodes = Vec::new();
+        for (id, node) in nodes.iter() {
+            let (status, _) = node.status_at(settings, now);
+            match status {
+                "online" => online += 1,
+                "stale" => stale += 1,
+                "offline" => offline += 1,
+                _ => {}
+            }
+            if status != "offline" {
+                online_gpus.extend(node.sample.gpus.iter().map(|gpu| (id.as_str(), gpu)));
+            }
+            let prev = state.nodes.get(id);
+            let needs_full = prev.is_none_or(|p| p.static_rev != node.static_rev);
+            if needs_full {
+                delta_nodes.push(DeltaNode::Full(node.output(id, settings, status)));
+            } else {
+                let prev = prev.unwrap();
+                let changed = settings_changed || prev.seq != node.seq || prev.status != status;
+                if changed {
+                    let proc_mode = if prev.proc_static_rev != node.proc_static_rev {
+                        ProcDeltaMode::Full
+                    } else if prev.proc_rev != node.proc_rev {
+                        ProcDeltaMode::MetricsOnly
+                    } else {
+                        ProcDeltaMode::Unchanged
+                    };
+                    let gpus = node
+                        .sample
+                        .gpus
+                        .iter()
+                        .map(|gpu| GpuDelta::from_gpu(gpu, proc_mode))
+                        .collect();
+                    delta_nodes.push(DeltaNode::Patch(NodePatch {
+                        node_id: id,
+                        seq: node.seq.unwrap_or_default(),
+                        status,
+                        sampled_at: node.sample.sampled_at,
+                        received_at: node.received_at,
+                        elapsed_ms: node.sample.elapsed_ms,
+                        refresh_interval: settings.refresh_interval,
+                        process_interval: settings.process_interval,
+                        error: node.sample.error.as_deref(),
+                        totals: Totals::from_gpus(
+                            node.sample.gpus.iter().map(|gpu| (id.as_str(), gpu)),
+                        ),
+                        procs_changed: matches!(proc_mode, ProcDeltaMode::Full),
+                        gpus,
+                    }));
+                }
+            }
+            state.nodes.insert(
+                id.clone(),
+                DeltaNodeState {
+                    seq: node.seq,
+                    status,
+                    static_rev: node.static_rev,
+                    proc_rev: node.proc_rev,
+                    proc_static_rev: node.proc_static_rev,
+                },
+            );
+        }
+        state.settings = Some(settings);
+        let totals = ClusterTotals {
+            node_count: nodes.len(),
+            online_node_count: online,
+            stale_node_count: stale,
+            offline_node_count: offline,
+            telemetry: Totals::from_gpus(online_gpus),
+        };
+        let json = serde_json::to_vec(&DeltaFrame {
+            delta: true,
+            ok: totals.online_node_count != 0,
+            seq,
+            timestamp: unix_time(),
+            totals,
+            nodes: delta_nodes,
+        })
+        .expect("cluster delta is serializable");
+        make_payload(seq, json)
+    }
+
     fn snapshot_at(&self, settings: Settings, now: Instant) -> ClusterPayload {
         let nodes = self.nodes.lock().unwrap();
         let seq = self.sequence();
@@ -584,14 +748,7 @@ impl Cluster {
             history,
         })
         .expect("cluster response is serializable");
-        let json = Bytes::from(json);
-        let text = Utf8Bytes::try_from(json.clone()).expect("serialized JSON is UTF-8");
-        let payload = ClusterPayload {
-            seq,
-            json,
-            text,
-            compressed: Arc::default(),
-        };
+        let payload = make_payload(seq, json);
         *cache = Some(CachedSnapshot {
             seq,
             settings,
@@ -630,6 +787,256 @@ impl Cluster {
             "telemetry": {"degraded_gpu_count": degraded, "invalid_metric_count": invalid},
             "database": {"enabled": false, "healthy": true},
         })
+    }
+}
+
+fn make_payload(seq: u64, json: Vec<u8>) -> ClusterPayload {
+    let json = Bytes::from(json);
+    let text = Utf8Bytes::try_from(json.clone()).expect("serialized JSON is UTF-8");
+    ClusterPayload {
+        seq,
+        json,
+        text,
+        compressed: Arc::default(),
+    }
+}
+
+fn cluster_totals(payloads: &[NodeOutput<'_>]) -> ClusterTotals {
+    ClusterTotals {
+        node_count: payloads.len(),
+        online_node_count: payloads
+            .iter()
+            .filter(|node| node.status == "online")
+            .count(),
+        stale_node_count: payloads
+            .iter()
+            .filter(|node| node.status == "stale")
+            .count(),
+        offline_node_count: payloads
+            .iter()
+            .filter(|node| node.status == "offline")
+            .count(),
+        telemetry: Totals::from_gpus(
+            payloads
+                .iter()
+                .filter(|node| node.status != "offline")
+                .flat_map(|node| node.gpus.iter().map(|gpu| (gpu.node_id, gpu.gpu))),
+        ),
+    }
+}
+
+fn same_static_layout(a: &Sample, b: &Sample) -> bool {
+    a.source == b.source
+        && a.driver_version == b.driver_version
+        && a.cuda_driver_version == b.cuda_driver_version
+        && a.nvml_version == b.nvml_version
+        && a.gpus.len() == b.gpus.len()
+        && a.gpus.iter().zip(b.gpus.iter()).all(|(x, y)| {
+            x.index == y.index
+                && x.uuid == y.uuid
+                && x.device_type == y.device_type
+                && x.card_id == y.card_id
+                && x.die_id == y.die_id
+                && x.name == y.name
+                && x.architecture == y.architecture
+                && x.pci_bus_id == y.pci_bus_id
+                && x.max_clock_sm_mhz == y.max_clock_sm_mhz
+                && x.max_clock_mem_mhz == y.max_clock_mem_mhz
+                && x.mig_mode == y.mig_mode
+                && x.ecc_mode == y.ecc_mode
+                && x.compute_mode == y.compute_mode
+                && x.performance.as_ref().map(|p| (&p.profile, &p.supported_metrics))
+                    == y.performance.as_ref().map(|p| (&p.profile, &p.supported_metrics))
+        })
+}
+
+fn same_process_identities(
+    a: &[constella_protocol::Process],
+    b: &[constella_protocol::Process],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.pid == y.pid
+                && x.name == y.name
+                && x.kind == y.kind
+                && x.ppid == y.ppid
+                && x.user_uid == y.user_uid
+                && x.user == y.user
+                && x.task_name == y.task_name
+                && x.exe == y.exe
+                && x.cmdline == y.cmdline
+                && x.cmdline_hash == y.cmdline_hash
+                && x.process_start_time == y.process_start_time
+                && x.parent_start_time == y.parent_start_time
+                && x.detail_status == y.detail_status
+                && x.detail_error == y.detail_error
+        })
+}
+
+#[derive(Clone, Copy)]
+enum ProcDeltaMode {
+    Unchanged,
+    MetricsOnly,
+    Full,
+}
+
+#[derive(Default)]
+pub struct DeltaState {
+    initialized: bool,
+    settings: Option<Settings>,
+    nodes: BTreeMap<String, DeltaNodeState>,
+}
+
+struct DeltaNodeState {
+    seq: Option<u64>,
+    status: &'static str,
+    static_rev: u64,
+    proc_rev: u64,
+    proc_static_rev: u64,
+}
+
+#[derive(Serialize)]
+struct DeltaFrame<'a> {
+    delta: bool,
+    ok: bool,
+    seq: u64,
+    timestamp: f64,
+    totals: ClusterTotals,
+    nodes: Vec<DeltaNode<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DeltaNode<'a> {
+    Full(NodeOutput<'a>),
+    Patch(NodePatch<'a>),
+}
+
+#[derive(Serialize)]
+struct NodePatch<'a> {
+    node_id: &'a str,
+    seq: u64,
+    status: &'static str,
+    sampled_at: f64,
+    received_at: f64,
+    elapsed_ms: f64,
+    refresh_interval: f64,
+    process_interval: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    totals: Totals,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    procs_changed: bool,
+    gpus: Vec<GpuDelta<'a>>,
+}
+
+#[derive(Serialize)]
+struct GpuDelta<'a> {
+    u: u32,
+    um: u32,
+    mu: u64,
+    mf: u64,
+    mt: u64,
+    mp: f64,
+    pw: f64,
+    pl: f64,
+    pp: f64,
+    t: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ps: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    te: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpm: Option<GpmDelta<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p: Option<&'a [constella_protocol::Process]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pm: Option<Vec<(u64, Option<u64>)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    o: Option<&'a [constella_protocol::OtherUser]>,
+}
+
+const LIVE_GPM_KEYS: [&str; 4] = [
+    "nvidia.gpm.sm_active",
+    "nvidia.gpm.sm_occupancy",
+    "nvidia.gpm.tensor_active",
+    "nvidia.gpm.dram_bw_active",
+];
+
+#[derive(Serialize)]
+struct GpmDelta<'a> {
+    s: &'a str,
+    at: f64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    m: BTreeMap<&'static str, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    err: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inv: &'a Vec<String>,
+}
+
+impl<'a> GpuDelta<'a> {
+    fn from_gpu(gpu: &'a Gpu, proc_mode: ProcDeltaMode) -> Self {
+        let gpm = gpu.performance.as_ref().map(|perf| {
+            let mut m = BTreeMap::new();
+            for key in LIVE_GPM_KEYS {
+                if let Some(&val) = perf.metrics.get(key) {
+                    m.insert(key, val);
+                }
+            }
+            GpmDelta {
+                s: &perf.status,
+                at: perf.sampled_at,
+                m,
+                err: perf.error.as_deref(),
+                inv: &perf.invalid_metrics,
+            }
+        });
+        let (p, pm, o) = match proc_mode {
+            ProcDeltaMode::Unchanged => (None, None, None),
+            ProcDeltaMode::MetricsOnly => (
+                None,
+                (!gpu.processes.is_empty()).then(|| {
+                    gpu.processes
+                        .iter()
+                        .map(|proc| (proc.gpu_memory_mb, proc.runtime_seconds))
+                        .collect()
+                }),
+                None,
+            ),
+            ProcDeltaMode::Full => (
+                Some(gpu.processes.as_slice()),
+                None,
+                Some(gpu.other_users.as_slice()),
+            ),
+        };
+        Self {
+            u: gpu.utilization_gpu,
+            um: gpu.utilization_mem,
+            mu: gpu.memory_used_mb,
+            mf: gpu.memory_free_mb,
+            mt: gpu.memory_total_mb,
+            mp: memory_percent(gpu),
+            pw: gpu.power_watts,
+            pl: gpu.power_limit_watts,
+            pp: power_percent(gpu),
+            t: gpu.temperature_c,
+            cs: gpu.clock_sm_mhz,
+            cm: gpu.clock_mem_mhz,
+            ps: gpu.pstate.as_deref(),
+            err: gpu.error.as_deref(),
+            te: &gpu.telemetry_errors,
+            gpm,
+            p,
+            pm,
+            o,
+        }
     }
 }
 
@@ -700,6 +1107,66 @@ mod tests {
         assert_eq!(status(&slower), "online");
         let offline = cluster.snapshot_at(settings, now + Duration::from_secs(30));
         assert_eq!(status(&offline), "offline");
+    }
+
+    #[test]
+    fn delta_mode_sends_initial_full_then_compact_patches_and_omits_unchanged_processes() {
+        let cluster = Cluster::default();
+        cluster.connect("node".into(), "host".into(), "test".into(), 1);
+        let settings = Settings::new(1.0, 5.0).unwrap();
+        let make_sample = |util: u32, mem_mb: u64, at: f64| Sample {
+            sampled_at: at,
+            source: "nvml".into(),
+            gpus: vec![Gpu {
+                index: 0,
+                device_type: "nvidia".into(),
+                uuid: "GPU-0".into(),
+                name: "NVIDIA H100".into(),
+                utilization_gpu: util,
+                memory_total_mb: 81920,
+                memory_used_mb: mem_mb,
+                memory_free_mb: 81920 - mem_mb,
+                power_watts: 300.0,
+                power_limit_watts: 700.0,
+                temperature_c: 55,
+                processes: vec![constella_protocol::Process {
+                    pid: 42,
+                    name: "python3".into(),
+                    gpu_memory_mb: mem_mb,
+                    kind: "compute".into(),
+                    cmdline: Some("python3 train.py --long-arg".into()),
+                    ..Default::default()
+                }],
+                ..Gpu::default()
+            }],
+            ..Sample::default()
+        };
+        cluster.ingest("node", 1, 1, make_sample(20, 10000, 10.0)).unwrap();
+        let mut state = DeltaState::default();
+        let first = cluster.delta(settings, &mut state);
+        let first_val: serde_json::Value = serde_json::from_slice(&first.json).unwrap();
+        assert!(first_val.get("delta").is_none());
+        assert_eq!(first_val["nodes"][0]["gpus"][0]["utilization_gpu"], 20);
+        assert_eq!(first_val["nodes"][0]["gpus"][0]["processes"][0]["pid"], 42);
+
+        // Second sample: only utilization changed, processes identical -> compact patch without processes
+        cluster.ingest("node", 1, 2, make_sample(85, 10000, 11.0)).unwrap();
+        let second = cluster.delta(settings, &mut state);
+        let second_val: serde_json::Value = serde_json::from_slice(&second.json).unwrap();
+        assert_eq!(second_val["delta"], true);
+        assert_eq!(second_val["nodes"][0]["gpus"][0]["u"], 85);
+        assert!(second_val["nodes"][0].get("procs_changed").is_none());
+        assert!(second_val["nodes"][0]["gpus"][0].get("p").is_none());
+        assert!(second.json.len() < first.json.len());
+
+        // Third sample: only process memory changed -> compact pm metrics update without full cmdline!
+        cluster.ingest("node", 1, 3, make_sample(90, 20000, 12.0)).unwrap();
+        let third = cluster.delta(settings, &mut state);
+        let third_val: serde_json::Value = serde_json::from_slice(&third.json).unwrap();
+        assert_eq!(third_val["delta"], true);
+        assert!(third_val["nodes"][0].get("procs_changed").is_none());
+        assert!(third_val["nodes"][0]["gpus"][0].get("p").is_none());
+        assert_eq!(third_val["nodes"][0]["gpus"][0]["pm"][0][0], 20000);
     }
 
     fn status(payload: &ClusterPayload) -> String {

@@ -44,8 +44,8 @@ export function connectLive(options: {
     received = false;
     invalidMessage = false;
     const protocol = location.protocol === "https:" ? "wss" : "ws";
-    const encoding = typeof DecompressionStream === "function" ? "?encoding=gzip" : "";
-    const current = new WebSocket(`${protocol}://${location.host}/ws/cluster${encoding}`);
+    const query = typeof DecompressionStream === "function" ? "?encoding=gzip&mode=delta" : "?mode=delta";
+    const current = new WebSocket(`${protocol}://${location.host}/ws/cluster${query}`);
     socket = current;
     const active = () => !stopped && socket === current;
     options.state("connecting");

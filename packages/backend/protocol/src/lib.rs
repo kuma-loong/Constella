@@ -176,7 +176,7 @@ pub struct Gpu {
     pub performance: Option<Performance>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct OtherUser {
     pub user: String,
     pub process_count: usize,
@@ -184,7 +184,7 @@ pub struct OtherUser {
     pub runtime_seconds: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Process {
     pub pid: u32,
     pub name: String,

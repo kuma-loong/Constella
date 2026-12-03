@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { createAnalyticsController, type Route } from "./analytics";
 import type { AppExtension, AppRoute } from "./app-extension";
 import { clusterRefreshInterval, findNode, sameInterval } from "./cluster-utils";
+import { applyClusterMessage } from "./cluster-delta";
 import { connectLive } from "./live-connection";
 import { TelemetryNotice } from "./telemetry-health";
 import { NodeConnectionNotice } from "./NodeConnectionState";
@@ -52,6 +53,33 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
     () => (snapshot && route.kind === "node" ? findNode(snapshot, route.nodeId) : null),
     [route, snapshot],
   );
+
+  const performanceNodesRef = useRef<{ sig: string; nodes: PerformanceNode[] | undefined }>({
+    sig: "",
+    nodes: initialNodes,
+  });
+  const performanceNodes = useMemo(() => {
+    if (!snapshot) return initialNodes;
+    const sig = snapshot.nodes
+      .map((n) => `${n.node_id}:${(n.performance_profiles || []).join(",")}:${n.gpus.map((g) => `${g.index}:${g.uuid}:${(g.performance?.supported_metrics || []).join(",")}`).join(";")}`)
+      .join("|");
+    if (sig === performanceNodesRef.current.sig && performanceNodesRef.current.nodes) {
+      return performanceNodesRef.current.nodes;
+    }
+    const next: PerformanceNode[] = snapshot.nodes.map((n) => ({
+      node_id: n.node_id,
+      performance_profiles: n.performance_profiles,
+      gpus: n.gpus.map((g) => ({
+        index: g.index,
+        uuid: g.uuid,
+        performance: g.performance
+          ? { supported_metrics: g.performance.supported_metrics }
+          : null,
+      })),
+    }));
+    performanceNodesRef.current = { sig, nodes: next };
+    return next;
+  }, [initialNodes, snapshot]);
 
   const selectedRefreshInterval = clusterRefreshInterval(snapshot) ?? currentRefreshInterval;
   const displayedLiveState = paused ? "paused" : liveState;
@@ -130,7 +158,7 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
   useEffect(() => {
     const connection = connectLive({
       message: (data) => {
-        const nextSnapshot = JSON.parse(data) as ClusterSnapshot;
+        const nextSnapshot = applyClusterMessage(latestSnapshotRef.current, data);
         latestSnapshotRef.current = nextSnapshot;
         if (!pausedRef.current) setSnapshot(nextSnapshot);
       },
@@ -336,7 +364,7 @@ export default function App({ extension, initialSettings, initialNodes, chartVie
           {route.kind !== "performance" && route.kind !== "extension" && <Summary snapshot={snapshot} route={coreRoute(route)} selectedNode={selectedNode} />}
         </section>
 
-        {visitedPerformance.current && <PerformancePage initialNodes={initialNodes} snapshot={snapshot} visible={route.kind === "performance"} />}
+        {visitedPerformance.current && <PerformancePage initialNodes={performanceNodes} visible={route.kind === "performance"} />}
 
         <section class="fabric-band" hidden={route.kind !== "overview"}>
           {route.kind === "overview" && (snapshot ? <Fabric snapshot={snapshot} /> : <div class="empty-panel">waiting for cluster fabric</div>)}
