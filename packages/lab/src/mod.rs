@@ -210,32 +210,42 @@ async fn authenticated(
         ) || path.starts_with("/nodes/"))
         && get_header(request.headers(), "accept").is_some_and(|v| v.contains("text/html"));
     let expires = identity.expires;
-    let bootstrap = lab.bootstrap.clone();
-    let audit_id = id.clone();
-    let (user, document_user) = match lab
-        .store
-        .run(move |conn| {
-            let user = store::resolve(conn, &identity, &bootstrap, &audit_id)?;
-            let payload = if document && user.status == "active" {
-                Some(
-                    store::user_payload(conn, &user.id)?
-                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-                )
-            } else {
-                None
-            };
-            Ok((user, payload))
-        })
-        .await
+    let (user, document_user) = if !document
+        && let Some(cached) = lab.store.cached_user(&identity)
     {
-        Ok(user) => user,
-        Err(error) => {
-            eprintln!("Lab identity lookup: {error}");
-            return reject(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "identity_store_unavailable",
-                &id,
-            );
+        (cached, None)
+    } else {
+        let bootstrap = lab.bootstrap.clone();
+        let audit_id = id.clone();
+        let identity_for_cache = identity.clone();
+        match lab
+            .store
+            .run(move |conn| {
+                let user = store::resolve(conn, &identity, &bootstrap, &audit_id)?;
+                let payload = if document && user.status == "active" {
+                    Some(
+                        store::user_payload(conn, &user.id)?
+                            .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                    )
+                } else {
+                    None
+                };
+                Ok((user, payload))
+            })
+            .await
+        {
+            Ok((user, payload)) => {
+                lab.store.cache_user(&identity_for_cache, &user);
+                (user, payload)
+            }
+            Err(error) => {
+                eprintln!("Lab identity lookup: {error}");
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_store_unavailable",
+                    &id,
+                );
+            }
         }
     };
     if user.status != "active"

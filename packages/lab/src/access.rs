@@ -2,6 +2,7 @@ use crate::Error;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -9,6 +10,8 @@ use tokio::sync::Mutex;
 
 const MAX_TOKEN_BYTES: usize = 16_384;
 const MAX_JWKS_BYTES: usize = 128 * 1024;
+const MAX_VERIFIED_TOKENS: usize = 256;
+const VERIFIED_TOKEN_TTL: Duration = Duration::from_secs(60);
 
 pub struct Access {
     issuer: String,
@@ -16,6 +19,7 @@ pub struct Access {
     client: Client,
     validation: Validation,
     keys: RwLock<Keys>,
+    verified: RwLock<HashMap<[u8; 32], (Identity, Instant)>>,
     refresh: Mutex<()>,
 }
 
@@ -92,6 +96,7 @@ impl Access {
             client,
             validation,
             keys: RwLock::default(),
+            verified: RwLock::default(),
             refresh: Mutex::default(),
         })
     }
@@ -99,6 +104,14 @@ impl Access {
     pub async fn verify(&self, token: &str) -> Result<Identity, Error> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err("Access token exceeds size limit".into());
+        }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let now_instant = Instant::now();
+        if let Some((identity, valid_until)) = self.verified.read().unwrap().get(&digest).cloned()
+            && now_instant < valid_until
+            && constella_protocol::unix_time() < (identity.expires + self.validation.leeway) as f64
+        {
+            return Ok(identity);
         }
         let header = decode_header(token)?;
         let kid = header
@@ -110,14 +123,27 @@ impl Access {
         }
         let key = self.key(&kid).await?;
         let claims = decode::<Identity>(token, &key, &self.validation)?.claims;
+        let now_unix = constella_protocol::unix_time() as u64;
         if claims.kind != "app"
             || claims.issuer != self.issuer
             || claims.subject.trim().is_empty()
             || claims.subject.len() > 255
             || super::store::normalize_email(&claims.email).is_none()
-            || claims.iat > constella_protocol::unix_time() as u64 + self.validation.leeway
+            || claims.iat > now_unix + self.validation.leeway
         {
             return Err("invalid Access application claims".into());
+        }
+        let remaining = claims.expires.saturating_sub(now_unix);
+        let ttl = VERIFIED_TOKEN_TTL.min(Duration::from_secs(remaining.max(1)));
+        {
+            let mut cache = self.verified.write().unwrap();
+            if cache.len() >= MAX_VERIFIED_TOKENS {
+                cache.retain(|_, (_, exp)| *exp > now_instant);
+                if cache.len() >= MAX_VERIFIED_TOKENS {
+                    cache.clear();
+                }
+            }
+            cache.insert(digest, (claims.clone(), now_instant + ttl));
         }
         Ok(claims)
     }
@@ -151,6 +177,7 @@ impl Access {
         let mut keys = self.keys.write().unwrap();
         keys.values = values;
         keys.refreshed = Some(Instant::now());
+        self.verified.write().unwrap().clear();
         key.ok_or_else(|| "Access signing key unavailable".into())
     }
 

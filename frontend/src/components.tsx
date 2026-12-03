@@ -1,4 +1,5 @@
 import { Icon } from "./icons";
+import { memo } from "preact/compat";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import type { Route } from "./analytics";
@@ -424,7 +425,7 @@ export function Fabric({ snapshot }: { snapshot: ClusterSnapshot }) {
   );
 }
 
-export function FabricNodeCard({ node, now }: { node: NodeSnapshot; now?: number }) {
+export const FabricNodeCard = memo(function FabricNodeCard({ node, now }: { node: NodeSnapshot; now?: number }) {
   const { status } = node;
   const offline = status === "offline";
   return (
@@ -460,7 +461,7 @@ export function FabricNodeCard({ node, now }: { node: NodeSnapshot; now?: number
       {status === "offline" || status === "error" ? <NodeStatusSeal status={status} /> : null}
     </a>
   );
-}
+});
 
 export function GpuGrid({ nodeId, node }: { nodeId: string; node: NodeSnapshot | null }) {
   if (!node) {
@@ -472,7 +473,7 @@ export function GpuGrid({ nodeId, node }: { nodeId: string; node: NodeSnapshot |
   return <>{node.gpus.map((gpu) => <GpuCard key={gpu.uuid} node={node} gpu={gpu} history={node.history[gpu.gpu_id || `${node.node_id}:${gpu.uuid}`] || {}} />)}</>;
 }
 
-export function GpuCard({
+export const GpuCard = memo(function GpuCard({
   node,
   gpu,
   history,
@@ -569,7 +570,7 @@ export function GpuCard({
       )}
     </article>
   );
-}
+});
 
 function PerformanceStat({ label, value, status }: { label: string; value?: number; status: string }) {
   return <GpuStat label={label} value={status === "available" ? (Number.isFinite(value) ? fmtPct(value || 0) : "n/a") : status} />;
@@ -598,24 +599,28 @@ export function Bar({ label, value, meta, tone }: { label: string; value: number
   );
 }
 
-export function Sparkline({ values, color, max }: { values: number[]; color: string; max: number }) {
+export const Sparkline = memo(function Sparkline({ values, color, max }: { values: number[]; color: string; max: number }) {
   const width = 180;
   const height = 46;
-  const points = values
-    .map((value, index) => {
-      const x = (index / Math.max(1, values.length - 1)) * width;
-      const y = height - (clamp(value) / max) * (height - 6) - 3;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+  const points = useMemo(
+    () =>
+      values
+        .map((value, index) => {
+          const x = (index / Math.max(1, values.length - 1)) * width;
+          const y = height - (clamp(value) / max) * (height - 6) - 3;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" "),
+    [values, max],
+  );
   return (
     <svg class="spark" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label="GPU history">
       {values.length >= 2 ? <polyline points={points} style={{ stroke: color }} /> : null}
     </svg>
   );
-}
+});
 
-export function ProcessSection({
+export const ProcessSection = memo(function ProcessSection({
   showDetails = true,
   hidden,
   nodeId,
@@ -628,7 +633,39 @@ export function ProcessSection({
   collapsed: boolean;
   showDetails?: boolean;
 }) {
-  const view = useMemo(() => buildProcessView(node), [node]);
+  const procCacheRef = useRef<{
+    nodeId: string;
+    status: string;
+    procs: (GpuInfo["processes"] | undefined)[];
+    others: (GpuInfo["other_users"] | undefined)[];
+    view: ReturnType<typeof buildProcessView>;
+  } | null>(null);
+  const view = useMemo(() => {
+    const prev = procCacheRef.current;
+    if (
+      prev &&
+      node &&
+      prev.nodeId === node.node_id &&
+      prev.status === node.status &&
+      prev.procs.length === node.gpus.length &&
+      node.gpus.every((g, i) => prev.procs[i] === g.processes && prev.others[i] === g.other_users)
+    ) {
+      return prev.view;
+    }
+    const next = buildProcessView(node);
+    if (node) {
+      procCacheRef.current = {
+        nodeId: node.node_id,
+        status: node.status,
+        procs: node.gpus.map((g) => g.processes),
+        others: node.gpus.map((g) => g.other_users),
+        view: next,
+      };
+    } else {
+      procCacheRef.current = null;
+    }
+    return next;
+  }, [node]);
   const [selectedProcess, setSelectedProcess] = useState<ProcessDetail | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const liveSelection = selectedProcess
@@ -733,7 +770,7 @@ export function ProcessSection({
       ) : null}
     </section>
   );
-}
+});
 
 function sameProcess(left: ProcessDetail, right: ProcessDetail) {
   return left.pid === right.pid && (

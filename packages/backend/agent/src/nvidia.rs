@@ -121,6 +121,8 @@ impl Nvidia {
             self.inventory_at = Some(start);
         }
         if refresh_processes {
+            let active_pids: std::collections::HashSet<u32> = details.keys().copied().collect();
+            self.procfs.prune(&active_pids);
             self.processes_at = Some(start);
         }
         Ok(Sample {

@@ -5,13 +5,17 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Semaphore;
+
+type ResolvedUserCache = HashMap<(String, String), (User, String, f64)>;
 
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     slots: Arc<Semaphore>,
+    resolved: Arc<RwLock<ResolvedUserCache>>,
 }
 
 #[derive(Clone)]
@@ -26,7 +30,28 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(super::schema::open(path)?)),
             slots: Arc::new(Semaphore::new(16)),
+            resolved: Arc::default(),
         })
+    }
+
+    pub fn cached_user(&self, identity: &Identity) -> Option<User> {
+        let now = unix_time();
+        let cache = self.resolved.read().unwrap();
+        cache
+            .get(&(identity.issuer.clone(), identity.subject.clone()))
+            .filter(|(_, email, last_login)| email == &identity.email && now - *last_login < 300.0)
+            .map(|(user, _, _)| user.clone())
+    }
+
+    pub fn cache_user(&self, identity: &Identity, user: &User) {
+        let mut cache = self.resolved.write().unwrap();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            (identity.issuer.clone(), identity.subject.clone()),
+            (user.clone(), identity.email.clone(), unix_time()),
+        );
     }
 
     pub async fn run<T: Send + 'static>(
@@ -35,9 +60,16 @@ impl Store {
     ) -> Result<T, Error> {
         let permit = self.slots.clone().try_acquire_owned()?;
         let conn = self.conn.clone();
+        let resolved = self.resolved.clone();
         Ok(tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            task(&mut conn.lock().unwrap())
+            let mut guard = conn.lock().unwrap();
+            let before = guard.total_changes();
+            let result = task(&mut guard);
+            if guard.total_changes() != before {
+                resolved.write().unwrap().clear();
+            }
+            result
         })
         .await??)
     }

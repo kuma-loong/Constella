@@ -3,7 +3,7 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { fmtMiBPerSecond, fmtPct } from "./format";
 import { fetchJson } from "./requests";
-import { lazy, Suspense } from "preact/compat";
+import { lazy, memo, Suspense } from "preact/compat";
 import type { GuideLocale } from "./guides/types";
 import {
   PERFORMANCE_GROUPS,
@@ -12,7 +12,7 @@ import {
   type MetricDefinition,
   type PerformanceMetricId,
 } from "./performance-metrics";
-import type { ClusterSnapshot, NodeSnapshot } from "./types";
+import type { NodeSnapshot } from "./types";
 
 const GuideDrawer = lazy(() => import("./guides/GuideDrawer").then(({ GuideDrawer }) => ({ default: GuideDrawer })));
 
@@ -62,6 +62,7 @@ type PerformancePayload = {
   until: number;
   metrics: string[];
   series: PerformanceSeries[];
+  fullResolution?: boolean;
 };
 
 type Selection = { from: number; to: number };
@@ -70,7 +71,7 @@ export type PerformanceNode = Pick<NodeSnapshot, "node_id" | "performance_profil
   gpus: { index: number; uuid: string; performance?: { supported_metrics?: string[]; metrics?: Record<string, number> } | null }[];
 };
 
-export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot: ClusterSnapshot | null; initialNodes?: PerformanceNode[]; visible: boolean }) {
+export const PerformancePage = memo(function PerformancePage({ initialNodes, visible }: { initialNodes?: PerformanceNode[]; visible: boolean }) {
   const initial = useMemo(() => new URLSearchParams(window.location.search), []);
   const [nodeId, setNodeId] = useState(initial.get("node") || "");
   const [gpuUuids, setGpuUuids] = useState<Set<string>>(() => {
@@ -91,8 +92,9 @@ export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot:
   const [guideLocale, setGuideLocale] = useState<GuideLocale>(() => readGuideLocale(initial));
   const requestRef = useRef(0);
   const guideTriggerRef = useRef<HTMLElement | null>(null);
+  const liveCacheRef = useRef<{ key: string; payload: PerformancePayload } | null>(null);
 
-  const nodes = snapshot?.nodes ?? initialNodes ?? [];
+  const nodes = initialNodes ?? [];
   const selectedNode = nodes.find((node) => node.node_id === nodeId) || null;
   const selectedNodeId = selectedNode?.node_id || "";
   const gpuQuery = Array.from(gpuUuids).filter(uuid => selectedNode?.gpus.some(gpu => gpu.uuid === uuid)).join(",");
@@ -224,27 +226,62 @@ export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot:
     };
   }, [guideOpen, visible]);
 
-  const fetchPerformance = useCallback(async (signal?: AbortSignal) => {
+  const fetchPerformance = useCallback(async (signal?: AbortSignal, allowIncremental = false) => {
     if (!visible || !selectedNodeId || !selectedNodeCapable || !gpuQuery || !metricQuery) {
+      liveCacheRef.current = null;
       setPayload(null);
       return;
     }
     const request = ++requestRef.current;
     const until = Date.now() / 1000;
+    const windowSince = until - rangeSeconds;
+    const cacheKey = `${selectedNodeId}|${gpuQuery}|${metricQuery}|${rangeSeconds}`;
+    const cached = allowIncremental && liveCacheRef.current?.key === cacheKey
+      ? liveCacheRef.current.payload
+      : null;
+    const canIncremental = Boolean(
+      cached
+      && cached.fullResolution
+      && cached.until > windowSince
+      && until - cached.until < rangeSeconds * 0.5,
+    );
     const params = new URLSearchParams({
       node_id: selectedNodeId,
       gpu_uuid: gpuQuery,
       metrics: metricQuery,
-      since: String(until - rangeSeconds),
+      since: String(canIncremental ? cached!.until + 1e-6 : windowSince),
       until: String(until),
       max_points: String(POINTS_PER_SERIES),
     });
-    setLoading(true);
+    if (!canIncremental) setLoading(true);
     try {
-      const nextPayload = await requestPerformance(params, signal);
+      const responsePayload = await requestPerformance(params, signal);
       if (request === requestRef.current && !signal?.aborted) {
-        setPayload(nextPayload);
-        setError(null);
+        const merged = canIncremental && cached
+          ? mergeIncrementalPerformance(cached, responsePayload, windowSince, until)
+          : responsePayload;
+        if (merged) {
+          liveCacheRef.current = { key: cacheKey, payload: merged };
+          setPayload(merged);
+          setError(null);
+        } else {
+          // Exceeded full-resolution point budget (e.g. faster refresh rate); fall back to full fetch.
+          liveCacheRef.current = null;
+          const fullParams = new URLSearchParams({
+            node_id: selectedNodeId,
+            gpu_uuid: gpuQuery,
+            metrics: metricQuery,
+            since: String(windowSince),
+            until: String(until),
+            max_points: String(POINTS_PER_SERIES),
+          });
+          const fullPayload = await requestPerformance(fullParams, signal);
+          if (request === requestRef.current && !signal?.aborted) {
+            liveCacheRef.current = { key: cacheKey, payload: fullPayload };
+            setPayload(fullPayload);
+            setError(null);
+          }
+        }
       }
     } catch (requestError) {
       if (request === requestRef.current && !signal?.aborted) {
@@ -262,8 +299,10 @@ export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot:
   useEffect(() => {
     const controller = new AbortController();
     let timer = 0;
+    let first = true;
     const refresh = async () => {
-      await fetchPerformance(controller.signal);
+      await fetchPerformance(controller.signal, !first && live);
+      first = false;
       if (live && visible && !controller.signal.aborted) {
         timer = window.setTimeout(() => void refresh(), liveRefreshMs);
       }
@@ -490,7 +529,7 @@ export function PerformancePage({ snapshot, initialNodes, visible }: { snapshot:
       ) : null}
     </section>
   );
-}
+});
 
 function PerformanceChart({
   definition,
@@ -868,15 +907,107 @@ async function requestPerformance(params: URLSearchParams, signal?: AbortSignal)
   const payload = await fetchJson<Omit<PerformancePayload, "series"> & { series: WireSeries[] }>(
     `/api/highres/performance?${params}`, { signal },
   );
-  const series = (payload.series ?? []).map(({ times, metrics, ...gpu }): PerformanceSeries => ({
-    ...gpu,
-    metrics: Object.fromEntries(Object.entries(metrics).map(([key, metric]) => {
-      if ("points" in metric) return [key, metric];
-      if (!times || times.length !== metric.values.length) throw new Error("Invalid performance time axis");
-      return [key, { summary: metric.summary, points: times.map((t, i) => [t, metric.values[i]]) }];
-    })),
-  }));
-  return { ...payload, series };
+  let fullResolution = payload.series?.length > 0;
+  const series = (payload.series ?? []).map(({ times, metrics, ...gpu }): PerformanceSeries => {
+    if (!times) fullResolution = false;
+    return {
+      ...gpu,
+      metrics: Object.fromEntries(Object.entries(metrics).map(([key, metric]) => {
+        if ("points" in metric) {
+          fullResolution = false;
+          return [key, metric];
+        }
+        if (!times || times.length !== metric.values.length) throw new Error("Invalid performance time axis");
+        return [key, { summary: metric.summary, points: times.map((t, i) => [t, metric.values[i]]) }];
+      })),
+    };
+  });
+  return { ...payload, series, fullResolution };
+}
+
+function summarizePoints(points: [number, number | null][]): MetricSummary {
+  const valid: number[] = [];
+  let sum = 0;
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const v = points[i][1];
+    if (v != null && Number.isFinite(v)) {
+      valid.push(v);
+      sum += v;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  const count = valid.length;
+  if (!count) {
+    return { avg: null, min: null, max: null, p95: null, sample_count: 0, expected_count: points.length, coverage: 0 };
+  }
+  valid.sort((a, b) => a - b);
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  const p95Idx = Math.ceil((count * 95) / 100) - 1;
+  return {
+    avg: round(sum / count),
+    min: round(minVal),
+    max: round(maxVal),
+    p95: round(valid[p95Idx]),
+    sample_count: count,
+    expected_count: points.length,
+    coverage: Math.round((count * 10000) / points.length) / 100,
+  };
+}
+
+function mergeIncrementalPerformance(
+  base: PerformancePayload,
+  delta: PerformancePayload,
+  windowSince: number,
+  windowUntil: number,
+): PerformancePayload | null {
+  if (!delta.fullResolution || base.series.length !== delta.series.length) {
+    return null;
+  }
+  const deltaByGpu = new Map(delta.series.map((s) => [s.gpu_uuid, s]));
+  const mergedSeries: PerformanceSeries[] = [];
+  for (const prevGpu of base.series) {
+    const nextGpu = deltaByGpu.get(prevGpu.gpu_uuid);
+    if (!nextGpu) return null;
+    const mergedMetrics: Record<string, MetricPayload> = {};
+    for (const [metricId, prevMetric] of Object.entries(prevGpu.metrics)) {
+      const nextMetric = nextGpu.metrics[metricId];
+      const prevPoints = prevMetric.points;
+      let startIdx = 0;
+      while (startIdx < prevPoints.length && prevPoints[startIdx][0] < windowSince) {
+        startIdx++;
+      }
+      const combined: [number, number | null][] = startIdx > 0 ? prevPoints.slice(startIdx) : prevPoints.slice();
+      const lastTs = combined.length ? combined[combined.length - 1][0] : -Infinity;
+      if (nextMetric) {
+        for (const pt of nextMetric.points) {
+          if (pt[0] > lastTs && pt[0] >= windowSince && pt[0] <= windowUntil) {
+            combined.push(pt);
+          }
+        }
+      }
+      if (combined.length > POINTS_PER_SERIES) {
+        return null;
+      }
+      mergedMetrics[metricId] = {
+        points: combined,
+        summary: summarizePoints(combined),
+      };
+    }
+    mergedSeries.push({
+      ...nextGpu,
+      metrics: mergedMetrics,
+    });
+  }
+  return {
+    ...delta,
+    since: windowSince,
+    until: windowUntil,
+    series: mergedSeries,
+    fullResolution: true,
+  };
 }
 
 function profileLabel(node: PerformanceNode) {

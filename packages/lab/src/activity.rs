@@ -2,7 +2,8 @@ use super::{Session, ownership};
 use crate::{App, cluster::ObservedNode, usage};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::{Extension, Json};
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use chrono::{Days, NaiveDate};
@@ -96,7 +97,8 @@ pub async fn endpoint(
     State(app): State<Arc<App>>,
     Extension(session): Extension<Session>,
     Query(args): Query<QueryArgs>,
-) -> Response {
+    headers: HeaderMap,
+) -> Result<HttpResponse, (StatusCode, Json<Value>)> {
     if session.user.role == "viewer" {
         return Err(error(StatusCode::FORBIDDEN, "member_required"));
     }
@@ -126,9 +128,7 @@ pub async fn endpoint(
         ));
     }
     if app.database.is_none() {
-        return Ok(Json(
-            json!({"enabled":false,"availability":"history_disabled"}),
-        ));
+        return Ok(Json(json!({"enabled":false,"availability":"history_disabled"})).into_response());
     }
     let now = unix_time();
     let days = local_days(now, period);
@@ -227,7 +227,7 @@ pub async fn endpoint(
         .try_acquire_owned()
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "activity_busy"))?;
     let status = status.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let payload = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let prepared = serde_json::from_slice::<Prepared>(&bytes).map_err(|_| {
             error(
@@ -235,7 +235,7 @@ pub async fn endpoint(
                 "activity_temporarily_unavailable",
             )
         })?;
-        render(
+        let Json(value) = render(
             prepared,
             nodes,
             day,
@@ -246,7 +246,13 @@ pub async fn endpoint(
                 cursor: args.cursor,
                 limit,
             },
-        )
+        )?;
+        serde_json::to_vec(&value).map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "activity_temporarily_unavailable",
+            )
+        })
     })
     .await
     .map_err(|_| {
@@ -254,7 +260,8 @@ pub async fn endpoint(
             StatusCode::SERVICE_UNAVAILABLE,
             "activity_temporarily_unavailable",
         )
-    })?
+    })??;
+    Ok(crate::json_bytes_response(payload, &headers))
 }
 
 fn local_days(now: f64, period: usize) -> Vec<Day> {
