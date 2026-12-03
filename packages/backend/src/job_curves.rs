@@ -1,7 +1,8 @@
 use crate::{App, highres, history, jobs};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use constella_protocol::{NVIDIA_GPM_PROFILE, unix_time};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params};
@@ -90,21 +91,29 @@ pub async fn gpu(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
     Query(options): Query<Options>,
-) -> jobs::Reply {
-    serve(app, key, options, false).await
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    serve(app, key, options, false, &headers).await
 }
 
 pub async fn performance(
     State(app): State<Arc<App>>,
     Path(key): Path<String>,
     Query(options): Query<Options>,
-) -> jobs::Reply {
-    serve(app, key, options, true).await
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    serve(app, key, options, true, &headers).await
 }
 
-async fn serve(app: Arc<App>, key: String, options: Options, performance: bool) -> jobs::Reply {
+async fn serve(
+    app: Arc<App>,
+    key: String,
+    options: Options,
+    performance: bool,
+    headers: &HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
     let Some(database) = &app.database else {
-        return Ok(Json(json!({"enabled": false, "series": []})));
+        return Ok(Json(json!({"enabled": false, "series": []})).into_response());
     };
     if options
         .padding_seconds
@@ -134,16 +143,20 @@ async fn serve(app: Arc<App>, key: String, options: Options, performance: bool) 
             curve["range_start"] = json!(window.since);
             curve["range_end"] = json!(window.until);
             curve["resolution_mode"] = json!(window.mode);
-            Ok(Some(curve))
+            let raw = serde_json::to_vec(&curve)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            Ok(Some(raw))
         })
         .await
         .map_err(jobs::read_error)?;
-    payload.map(Json).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"detail":"job not found"})),
-        )
-    })
+    payload
+        .map(|raw| crate::json_bytes_response(raw, headers))
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail":"job not found"})),
+            )
+        })
 }
 
 fn label(gpu: &jobs::Device) -> String {
@@ -278,7 +291,7 @@ fn performance_curve(
                     .interval
             })
             .min_by(f64::total_cmp);
-        let mut curve = cache.query(highres::PerformanceQuery {
+        let mut curve = serde_json::to_value(cache.query(highres::PerformanceQuery {
             view: None,
             node_id: job.node_id.clone(),
             gpu_uuid: Some(
@@ -293,7 +306,8 @@ fn performance_curve(
             until: Some(window.until),
             max_points: Some(5000),
             summary_only: false,
-        });
+        }))
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         curve["source"] = json!("high_res_memory");
         curve["resolution_seconds"] = json!(interval);
         curve

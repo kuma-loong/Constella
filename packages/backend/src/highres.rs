@@ -289,7 +289,7 @@ impl Highres {
         })
     }
 
-    pub fn query(&self, request: PerformanceQuery) -> Value {
+    pub fn query(&self, request: PerformanceQuery) -> PerformanceResponse {
         let until = request.until.unwrap_or_else(unix_time).min(unix_time());
         let since = request.since.unwrap_or(until - 900.0).max(0.0);
         let (since, until) = (since.min(until), since.max(until));
@@ -317,22 +317,77 @@ impl Highres {
             rings.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
             rings
         };
-        let series: Vec<_> = rings.into_iter().map(|(index, uuid, name, status, supported, frames)| {
-            // The full-resolution metrics share the frame clock. Downsampled metrics
-            // have independent extrema and therefore keep their own timestamps.
-            let shared = request.view.as_deref()==Some("chart") && !request.summary_only && frames.len()<=max_points;
-            let values: BTreeMap<_, _> = metrics.iter().filter(|(index, _)| supported & (1 << index) != 0)
-                .map(|(index, name)| (*name, summarize(&frames, *index, max_points, request.summary_only,shared)))
-                .collect();
-            let mut device=json!({"node_id": request.node_id, "gpu_uuid": uuid, "gpu_index": index, "name": name,
-                "status": status, "metrics": values});
-            if shared { device["times"]=json!(frames.iter().map(|f|f.at).collect::<Vec<_>>()); }
-            device
-        }).collect();
+        let series: Vec<_> = rings
+            .into_iter()
+            .map(|(index, uuid, name, status, supported, frames)| {
+                // The full-resolution metrics share the frame clock. Downsampled metrics
+                // have independent extrema and therefore keep their own timestamps.
+                let shared = request.view.as_deref() == Some("chart")
+                    && !request.summary_only
+                    && frames.len() <= max_points;
+                let values: BTreeMap<_, _> = metrics
+                    .iter()
+                    .filter(|(index, _)| supported & (1 << index) != 0)
+                    .map(|(index, name)| {
+                        (
+                            *name,
+                            summarize(&frames, *index, max_points, request.summary_only, shared),
+                        )
+                    })
+                    .collect();
+                let times = shared.then(|| frames.iter().map(|f| f.at).collect::<Vec<_>>());
+                PerformanceSeriesOut {
+                    node_id: request.node_id.clone(),
+                    gpu_uuid: uuid,
+                    gpu_index: index,
+                    name,
+                    status,
+                    metrics: values,
+                    times,
+                }
+            })
+            .collect();
         let names: Vec<_> = metrics.into_iter().map(|(_, name)| name).collect();
-        json!({"enabled": self.enabled, "profile": NVIDIA_GPM_PROFILE, "since": since,
-            "until": until, "metrics": names, "series": series})
+        PerformanceResponse {
+            enabled: self.enabled,
+            profile: NVIDIA_GPM_PROFILE,
+            since,
+            until,
+            metrics: names,
+            series,
+        }
     }
+}
+
+#[derive(Serialize)]
+pub struct PerformanceResponse {
+    enabled: bool,
+    profile: &'static str,
+    since: f64,
+    until: f64,
+    metrics: Vec<&'static str>,
+    series: Vec<PerformanceSeriesOut>,
+}
+
+#[derive(Serialize)]
+struct PerformanceSeriesOut {
+    node_id: String,
+    gpu_uuid: String,
+    gpu_index: u32,
+    name: String,
+    status: String,
+    metrics: BTreeMap<&'static str, MetricOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    times: Option<Vec<f64>>,
+}
+
+#[derive(Serialize)]
+struct MetricOut {
+    summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    values: Option<Vec<Option<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    points: Option<Vec<(f64, Option<f32>)>>,
 }
 
 fn split(value: Option<&str>) -> Vec<&str> {
@@ -394,11 +449,23 @@ fn summarize(
     limit: usize,
     summary_only: bool,
     shared_axis: bool,
-) -> Value {
-    let mut values: Vec<_> = frames
-        .iter()
-        .filter_map(|frame| frame.value(index))
-        .collect();
+) -> MetricOut {
+    let mut values = Vec::with_capacity(frames.len());
+    let mut sum = 0.0f64;
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+    for frame in frames {
+        if let Some(v) = frame.value(index) {
+            values.push(v);
+            sum += f64::from(v);
+            if v < min_val {
+                min_val = v;
+            }
+            if v > max_val {
+                max_val = v;
+            }
+        }
+    }
     let round = |value: f64| (value * 1000.0).round() / 1000.0;
     let count = values.len();
     let mut summary = Summary {
@@ -411,17 +478,20 @@ fn summarize(
         coverage: 0.0,
     };
     if count > 0 {
-        values.sort_unstable_by(f32::total_cmp);
-        summary.avg = Some(round(
-            values.iter().map(|value| f64::from(*value)).sum::<f64>() / count as f64,
-        ));
-        summary.min = Some(round(f64::from(values[0])));
-        summary.max = Some(round(f64::from(values[count - 1])));
-        summary.p95 = Some(round(f64::from(values[(count * 95).div_ceil(100) - 1])));
+        let p95_idx = (count * 95).div_ceil(100) - 1;
+        let (_, p95, _) = values.select_nth_unstable_by(p95_idx, f32::total_cmp);
+        summary.avg = Some(round(sum / count as f64));
+        summary.min = Some(round(f64::from(min_val)));
+        summary.max = Some(round(f64::from(max_val)));
+        summary.p95 = Some(round(f64::from(*p95)));
         summary.coverage = (count as f64 * 10000.0 / frames.len() as f64).round() / 100.0;
     }
     if shared_axis {
-        return json!({"summary":summary,"values":frames.iter().map(|frame|frame.value(index)).collect::<Vec<_>>()});
+        return MetricOut {
+            summary,
+            values: Some(frames.iter().map(|frame| frame.value(index)).collect()),
+            points: None,
+        };
     }
     let indices = if summary_only {
         Vec::new()
@@ -434,7 +504,11 @@ fn summarize(
         .into_iter()
         .map(|offset| (frames[offset].at, frames[offset].value(index)))
         .collect();
-    json!({ "summary": summary, "points": points })
+    MetricOut {
+        summary,
+        values: None,
+        points: Some(points),
+    }
 }
 
 fn downsample(frames: &[Frame], index: usize, limit: usize) -> Vec<usize> {
@@ -508,7 +582,7 @@ pub async fn performance(
     })
 }
 
-fn performance_response(payload: &Value, accepts_gzip: bool) -> Result<Response, Error> {
+fn performance_response<T: Serialize>(payload: &T, accepts_gzip: bool) -> Result<Response, Error> {
     let raw = serde_json::to_vec(payload)?;
     let gzip = accepts_gzip && raw.len() >= 1024;
     let bytes = if gzip {
@@ -548,8 +622,8 @@ mod tests {
                 valid: if i % 5 == 0 { 0 } else { 1 },
             })
             .collect();
-        let old = summarize(&frames, 0, 1000, false, false);
-        let new = summarize(&frames, 0, 1000, false, true);
+        let old = serde_json::to_value(summarize(&frames, 0, 1000, false, false)).unwrap();
+        let new = serde_json::to_value(summarize(&frames, 0, 1000, false, true)).unwrap();
         assert_eq!(old["summary"], new["summary"]);
         for (i, frame) in frames.iter().enumerate() {
             assert_eq!(old["points"][i], json!([frame.at, new["values"][i]]));

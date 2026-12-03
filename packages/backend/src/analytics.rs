@@ -65,9 +65,12 @@ pub async fn node(
 pub async fn cached(
     app: Arc<App>,
     key: String,
+    headers: &axum::http::HeaderMap,
     load: impl FnOnce(&Connection) -> rusqlite::Result<Value> + Send + 'static,
 ) -> Response {
-    cached_encoded(app, key, false, load).await
+    let gzip = crate::accepts_gzip(headers);
+    let key = if gzip { format!("{key}:gz") } else { key };
+    cached_encoded(app, key, gzip, load).await
 }
 
 async fn cached_encoded(

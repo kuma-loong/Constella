@@ -1,13 +1,14 @@
 use crate::App;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use constella_protocol::unix_time;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 const DAY: f64 = 86_400.0;
@@ -123,6 +124,21 @@ impl Group {
     }
 }
 
+fn key_parts(
+    pid: i64,
+    ppid: Option<i64>,
+    first_seen: f64,
+    process_start: Option<f64>,
+    parent_start: Option<f64>,
+) -> (u64, i64) {
+    let started = process_start.filter(|at| *at != 0.0).unwrap_or(first_seen);
+    let (at, owner_pid) = match parent_start.zip(ppid) {
+        Some((parent, ppid)) if (0.0..=600.0).contains(&(started - parent)) => (parent, ppid),
+        _ => (started, pid),
+    };
+    (at.to_bits(), owner_pid)
+}
+
 pub fn key(
     node: &str,
     user: &str,
@@ -132,13 +148,10 @@ pub fn key(
     process_start: Option<f64>,
     parent_start: Option<f64>,
 ) -> String {
-    let started = process_start.filter(|at| *at != 0.0).unwrap_or(first_seen);
-    let (at, pid) = match parent_start.zip(ppid) {
-        Some((parent, ppid)) if (0.0..=600.0).contains(&(started - parent)) => (parent, ppid),
-        _ => (started, pid),
-    };
+    let (at_bits, owner_pid) = key_parts(pid, ppid, first_seen, process_start, parent_start);
+    let at = f64::from_bits(at_bits);
     let at = serde_json::to_string(&at).expect("SQLite timestamp is serializable");
-    format!("{node}:{user}:{at}:{pid}")
+    format!("{node}:{user}:{at}:{owner_pid}")
 }
 
 fn query(
@@ -175,8 +188,72 @@ fn query(
         values.extend([SqlValue::Integer(pid), SqlValue::Integer(pid)]);
     }
 
+    let needle = filters
+        .q
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let sql_prefilter = owner.is_none()
+        && !needle.is_empty()
+        && needle.is_ascii()
+        && !needle.bytes().any(|b| b.is_ascii_whitespace());
+
     let tx = conn.unchecked_transaction()?;
-    let mut candidates: HashMap<String, (f64, Vec<i64>)> = HashMap::new();
+    type CandidateKey = (String, String, u64, i64);
+
+    // Fast path for ASCII substring search: find matching job keys in one SQL scan
+    // before grouping sessions or joining process_gpu_usages.
+    let matched_keys: Option<HashSet<CandidateKey>> = if sql_prefilter {
+        let mut match_clauses = clauses.clone();
+        match_clauses.push(
+            "(INSTR(LOWER(COALESCE(s.user, '')), ?) > 0
+              OR INSTR(LOWER(s.task_name), ?) > 0
+              OR INSTR(LOWER(s.process_name), ?) > 0
+              OR INSTR(LOWER(COALESCE(s.exe, '')), ?) > 0
+              OR INSTR(LOWER(COALESCE(s.cmdline_text, '')), ?) > 0
+              OR INSTR(CAST(s.pid AS TEXT), ?) > 0)",
+        );
+        let mut match_values = values.clone();
+        for _ in 0..6 {
+            match_values.push(SqlValue::Text(needle.clone()));
+        }
+        let match_sql = format!(
+            "SELECT s.node_id, s.user, s.pid, s.ppid, s.first_seen_at,
+                    s.process_start_time, s.parent_start_time
+             FROM process_sessions s WHERE {}",
+            match_clauses.join(" AND ")
+        );
+        let mut keys = HashSet::new();
+        {
+            let mut stmt = tx.prepare(&match_sql)?;
+            let mut rows = stmt.query(params_from_iter(match_values))?;
+            while let Some(row) = rows.next()? {
+                let node: String = row.get(0)?;
+                let user = row
+                    .get::<_, Option<String>>(1)?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
+                let (at_bits, owner_pid) = key_parts(
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                );
+                keys.insert((node, user, at_bits, owner_pid));
+            }
+        }
+        if keys.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        Some(keys)
+    } else {
+        None
+    };
+
+    let mut candidates: HashMap<CandidateKey, (f64, Vec<i64>)> = HashMap::new();
     {
         let sql = format!(
             "SELECT s.rowid, s.last_seen_at, s.node_id, s.user, s.pid, s.ppid,
@@ -188,26 +265,32 @@ fn query(
         let mut rows = stmt.query(params_from_iter(values))?;
         while let Some(row) = rows.next()? {
             let node: String = row.get(2)?;
-            let user: Option<String> = row.get(3)?;
-            let user = user
+            let user_opt: Option<String> = row.get(3)?;
+            let user_str = user_opt
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown");
-            let job_key = key(
-                &node,
-                user,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            );
-            if owner.is_some_and(|(_, requested)| job_key != requested) {
+            let pid: i64 = row.get(4)?;
+            let ppid: Option<i64> = row.get(5)?;
+            let first_seen: f64 = row.get(6)?;
+            let proc_start: Option<f64> = row.get(7)?;
+            let parent_start: Option<f64> = row.get(8)?;
+            if let Some((_, requested)) = owner {
+                let full_key = key(&node, user_str, pid, ppid, first_seen, proc_start, parent_start);
+                if full_key != requested {
+                    continue;
+                }
+            }
+            let (at_bits, owner_pid) = key_parts(pid, ppid, first_seen, proc_start, parent_start);
+            let cand_key = (node, user_str.to_owned(), at_bits, owner_pid);
+            if let Some(ref allowed) = matched_keys
+                && !allowed.contains(&cand_key)
+            {
                 continue;
             }
             let last: f64 = row.get(1)?;
             let entry = candidates
-                .entry(job_key)
+                .entry(cand_key)
                 .or_insert_with(|| (last, Vec::new()));
             entry.0 = entry.0.max(last);
             entry.1.push(row.get(0)?);
@@ -215,12 +298,6 @@ fn query(
     }
     let mut candidates: Vec<_> = candidates.into_values().collect();
     candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let needle = filters
-        .q
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
     let limit = filters.limit.unwrap_or(100).clamp(1, 500);
     let mut jobs: Vec<Job> = Vec::new();
     for batch in candidates.chunks(limit.clamp(32, 256)) {
@@ -229,10 +306,13 @@ fn query(
         if jobs.len() == limit && jobs[limit - 1].last_seen_at > batch[0].0 {
             break;
         }
-        let ids: Vec<_> = batch
+        let ids: Vec<i64> = batch
             .iter()
             .flat_map(|(_, rows)| rows.iter().copied())
             .collect();
+        if ids.is_empty() {
+            continue;
+        }
         jobs.extend(
             job_details(&tx, &ids)?
                 .into_iter()
@@ -310,6 +390,30 @@ fn add_row(groups: &mut HashMap<String, Group>, row: &Row<'_>) -> rusqlite::Resu
     Ok(())
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn matches(job: &Job, request: &Filters, needle: &str) -> bool {
     if request
         .status
@@ -322,8 +426,26 @@ fn matches(job: &Job, request: &Filters, needle: &str) -> bool {
     {
         return false;
     }
-    needle.is_empty()
-        || job.user.to_lowercase().contains(needle)
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && !needle.bytes().any(|b| b.is_ascii_whitespace()) {
+        return contains_ascii_ci(&job.user, needle)
+            || job.sessions.iter().any(|session| {
+                contains_ascii_ci(&session.task_name, needle)
+                    || contains_ascii_ci(&session.process_name, needle)
+                    || session
+                        .exe
+                        .as_deref()
+                        .is_some_and(|s| contains_ascii_ci(s, needle))
+                    || session
+                        .cmdline_text
+                        .as_deref()
+                        .is_some_and(|s| contains_ascii_ci(s, needle))
+                    || session.pid.to_string().contains(needle)
+            });
+    }
+    job.user.to_lowercase().contains(needle)
         || job.sessions.iter().any(|session| {
             format!(
                 "{} {} {} {} {}",
@@ -338,11 +460,19 @@ fn matches(job: &Job, request: &Filters, needle: &str) -> bool {
         })
 }
 
-pub type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+#[derive(Serialize)]
+struct JobsResponse {
+    enabled: bool,
+    items: Vec<Job>,
+}
 
-pub async fn search(State(app): State<Arc<App>>, Query(request): Query<Filters>) -> Reply {
+pub async fn search(
+    State(app): State<Arc<App>>,
+    Query(request): Query<Filters>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
     let Some(db) = &app.database else {
-        return Ok(Json(json!({"enabled": false, "items": []})));
+        return Ok(Json(json!({"enabled": false, "items": []})).into_response());
     };
     if [
         request.since,
@@ -359,16 +489,18 @@ pub async fn search(State(app): State<Arc<App>>, Query(request): Query<Filters>)
             Json(json!({"detail": "invalid Jobs time filter"})),
         ));
     }
-    let items = db
+    let raw = db
         .read(move |conn| {
-            Ok(query(conn, &request, None)?
-                .into_iter()
-                .map(|job| json!(job))
-                .collect::<Vec<_>>())
+            let items = query(conn, &request, None)?;
+            serde_json::to_vec(&JobsResponse {
+                enabled: true,
+                items,
+            })
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
         .await
         .map_err(read_error)?;
-    Ok(Json(json!({"enabled": true, "items": items})))
+    Ok(crate::json_bytes_response(raw, &headers))
 }
 
 pub fn lookup(conn: &Connection, job_key: &str) -> rusqlite::Result<Option<Job>> {
@@ -395,15 +527,26 @@ pub fn lookup(conn: &Connection, job_key: &str) -> rusqlite::Result<Option<Job>>
         .find(|job| job.job_key == job_key))
 }
 
-pub async fn detail(State(app): State<Arc<App>>, Path(job_key): Path<String>) -> Reply {
+pub async fn detail(
+    State(app): State<Arc<App>>,
+    Path(job_key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
     let Some(db) = &app.database else {
-        return Ok(Json(json!({"enabled": false})));
+        return Ok(Json(json!({"enabled": false})).into_response());
     };
-    let job = db
-        .read(move |conn| lookup(conn, &job_key))
+    let raw = db
+        .read(move |conn| {
+            let Some(item) = lookup(conn, &job_key)? else {
+                return Ok(None);
+            };
+            let bytes = serde_json::to_vec(&json!({"enabled": true, "item": item}))
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            Ok(Some(bytes))
+        })
         .await
         .map_err(read_error)?;
-    job.map(|item| Json(json!({"enabled": true, "item": item})))
+    raw.map(|bytes| crate::json_bytes_response(bytes, &headers))
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,

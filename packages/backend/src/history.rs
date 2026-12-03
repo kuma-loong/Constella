@@ -1,7 +1,8 @@
 use crate::App;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use constella_protocol::unix_time;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-type Reply = Result<([(header::HeaderName, &'static str); 1], Vec<u8>), (StatusCode, Json<Value>)>;
+type Reply = Result<Response, (StatusCode, Json<Value>)>;
 
 #[derive(Serialize)]
 struct History {
@@ -38,8 +39,12 @@ pub struct TaskQuery {
     limit: Option<i64>,
 }
 
-pub async fn gpu(State(app): State<Arc<App>>, Query(query): Query<GpuQuery>) -> Reply {
-    read(&app, move |conn| {
+pub async fn gpu(
+    State(app): State<Arc<App>>,
+    Query(query): Query<GpuQuery>,
+    headers: HeaderMap,
+) -> Reply {
+    read(&app, &headers, move |conn| {
         let span = query
             .since
             .map_or(0.0, |since| query.until.unwrap_or_else(unix_time) - since);
@@ -78,8 +83,12 @@ pub fn gpu_rows(
             FROM gpu_metric_rollups", filters, "ORDER BY bucket_start ASC LIMIT ?", [SqlValue::Integer(limit)])
 }
 
-pub async fn tasks(State(app): State<Arc<App>>, Query(query): Query<TaskQuery>) -> Reply {
-    read(&app, move |conn| {
+pub async fn tasks(
+    State(app): State<Arc<App>>,
+    Query(query): Query<TaskQuery>,
+    headers: HeaderMap,
+) -> Reply {
+    read(&app, &headers, move |conn| {
         let mut filters = Vec::new();
         text_filter(&mut filters, "user = ?", query.user);
         text_filter(&mut filters, "status = ?", query.status);
@@ -97,8 +106,8 @@ pub async fn tasks(State(app): State<Arc<App>>, Query(query): Query<TaskQuery>) 
     .await
 }
 
-pub async fn users(State(app): State<Arc<App>>) -> Reply {
-    read(&app, |conn| {
+pub async fn users(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    read(&app, &headers, |conn| {
         fetch(
             conn,
             "
@@ -115,6 +124,7 @@ pub async fn users(State(app): State<Arc<App>>) -> Reply {
 
 async fn read(
     app: &App,
+    headers: &HeaderMap,
     query: impl FnOnce(&Connection) -> rusqlite::Result<Vec<Value>> + Send + 'static,
 ) -> Reply {
     let result = match &app.database {
@@ -131,7 +141,7 @@ async fn read(
         None => Ok(br#"{"enabled":false,"items":[]}"#.to_vec()),
     };
     match result {
-        Ok(payload) => Ok(([(header::CONTENT_TYPE, "application/json")], payload)),
+        Ok(payload) => Ok(crate::json_bytes_response(payload, headers)),
         Err(error) => {
             eprintln!("SQLite history query: {error}");
             let status = if error.is::<tokio::sync::TryAcquireError>() {
