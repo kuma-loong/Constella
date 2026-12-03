@@ -154,6 +154,13 @@ pub fn key(
     format!("{node}:{user}:{at}:{owner_pid}")
 }
 
+const TEXT_MATCH: &str = "(INSTR(LOWER(COALESCE(NULLIF(s.user, ''), 'unknown')), ?) > 0
+              OR INSTR(LOWER(s.task_name), ?) > 0
+              OR INSTR(LOWER(s.process_name), ?) > 0
+              OR INSTR(LOWER(COALESCE(s.exe, '')), ?) > 0
+              OR INSTR(LOWER(COALESCE(s.cmdline_text, '')), ?) > 0
+              OR INSTR(CAST(s.pid AS TEXT), ?) > 0)";
+
 fn query(
     conn: &Connection,
     filters: &Filters,
@@ -202,18 +209,26 @@ fn query(
     let tx = conn.unchecked_transaction()?;
     type CandidateKey = (String, String, u64, i64);
 
+    // Common search terms fill the result limit from the newest jobs. A small
+    // indexed sample avoids paying for a second full scan in that case.
+    let common_term = if sql_prefilter {
+        let sql = format!(
+            "SELECT COUNT(*) FROM (SELECT * FROM process_sessions s WHERE {}
+             ORDER BY s.last_seen_at DESC LIMIT 32) s WHERE {TEXT_MATCH}", clauses.join(" AND ")
+        );
+        let probe_values = values.iter().cloned().chain(
+            std::iter::repeat_n(SqlValue::Text(needle.clone()), 6)
+        );
+        tx.query_row(&sql, params_from_iter(probe_values), |row| row.get::<_, i64>(0))? >= 8
+    } else {
+        false
+    };
+
     // Fast path for ASCII substring search: find matching job keys in one SQL scan
     // before grouping sessions or joining process_gpu_usages.
-    let matched_keys: Option<HashSet<CandidateKey>> = if sql_prefilter {
+    let matched_keys: Option<HashSet<CandidateKey>> = if sql_prefilter && !common_term {
         let mut match_clauses = clauses.clone();
-        match_clauses.push(
-            "(INSTR(LOWER(COALESCE(s.user, '')), ?) > 0
-              OR INSTR(LOWER(s.task_name), ?) > 0
-              OR INSTR(LOWER(s.process_name), ?) > 0
-              OR INSTR(LOWER(COALESCE(s.exe, '')), ?) > 0
-              OR INSTR(LOWER(COALESCE(s.cmdline_text, '')), ?) > 0
-              OR INSTR(CAST(s.pid AS TEXT), ?) > 0)",
-        );
+        match_clauses.push(TEXT_MATCH);
         let mut match_values = values.clone();
         for _ in 0..6 {
             match_values.push(SqlValue::Text(needle.clone()));
