@@ -78,6 +78,24 @@ impl Lab {
 }
 
 pub fn protect(router: Router, app: Arc<App>) -> Router {
+    let prewarm_app = app.clone();
+    tokio::spawn(async move {
+        let mut shutdown = prewarm_app.shutdown.subscribe();
+        let Some(lab) = prewarm_app.lab.as_ref() else {
+            return;
+        };
+        // Pre-warm JWKS immediately on startup and refresh proactively every 30 minutes.
+        loop {
+            tokio::select! {
+                _ = lab.access.prewarm() => {},
+                _ = shutdown.wait_for(|closed| *closed) => return,
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1800)) => {},
+                _ = shutdown.wait_for(|closed| *closed) => return,
+            }
+        }
+    });
     let protected = router
         .merge(api::routes(app.clone()))
         .layer(middleware::from_fn_with_state(app, authenticate));

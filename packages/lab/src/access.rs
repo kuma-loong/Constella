@@ -81,8 +81,8 @@ impl Access {
         let client = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
             .build()?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[audience]);
@@ -148,6 +148,21 @@ impl Access {
         Ok(claims)
     }
 
+    pub async fn prewarm(&self) {
+        let _refresh = self.refresh.lock().await;
+        match self.fetch_keys().await {
+            Ok(values) => {
+                let mut keys = self.keys.write().unwrap();
+                keys.values = values;
+                keys.refreshed = Some(Instant::now());
+                keys.attempted = Some(Instant::now());
+            }
+            Err(error) => {
+                eprintln!("Lab Access background key refresh failed: {error}");
+            }
+        }
+    }
+
     async fn key(&self, kid: &str) -> Result<DecodingKey, Error> {
         if let Some(key) = self.cached_key(kid) {
             return Ok(key);
@@ -158,10 +173,15 @@ impl Access {
         }
         {
             let mut keys = self.keys.write().unwrap();
-            if keys
-                .attempted
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
-            {
+            let cooldown = if keys.values.is_empty() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(10)
+            };
+            if keys.attempted.is_some_and(|at| at.elapsed() < cooldown) {
+                if let Some(stale) = self.stale_key_locked(&keys, kid) {
+                    return Ok(stale);
+                }
                 return Err("Access signing key unavailable".into());
             }
             keys.attempted = Some(Instant::now());
@@ -170,6 +190,10 @@ impl Access {
             Ok(keys) => keys,
             Err(error) => {
                 eprintln!("Lab Access key refresh failed: {error}");
+                let keys = self.keys.read().unwrap();
+                if let Some(stale) = self.stale_key_locked(&keys, kid) {
+                    return Ok(stale);
+                }
                 return Err(error);
             }
         };
@@ -179,6 +203,17 @@ impl Access {
         keys.refreshed = Some(Instant::now());
         self.verified.write().unwrap().clear();
         key.ok_or_else(|| "Access signing key unavailable".into())
+    }
+
+    fn stale_key_locked(&self, cached: &Keys, kid: &str) -> Option<DecodingKey> {
+        if cached
+            .refreshed
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(86_400))
+        {
+            cached.values.get(kid).cloned()
+        } else {
+            None
+        }
     }
 
     fn cached_key(&self, kid: &str) -> Option<DecodingKey> {
