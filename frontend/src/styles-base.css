@@ -185,14 +185,13 @@ a:focus-visible {
   align-items: baseline;
   gap: 1rem;
   padding: 1rem;
-  border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.8rem;
 }
 
 .project-footer a {
   color: inherit;
-  text-underline-offset: 0.18em;
+  text-decoration: none;
 }
 
 .project-repo {
