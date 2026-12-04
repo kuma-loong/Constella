@@ -195,6 +195,12 @@ a:focus-visible {
   text-underline-offset: 0.18em;
 }
 
+.project-repo {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+}
+
 .project-footer a:hover {
   color: var(--accent-strong);
 }
