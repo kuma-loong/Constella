@@ -106,6 +106,8 @@ html {
 }
 
 body {
+  display: flex;
+  flex-direction: column;
   margin: 0;
   min-width: 320px;
   min-height: 100dvh;
@@ -171,8 +173,30 @@ a:focus-visible {
 }
 
 #app {
+  flex: 1;
   position: relative;
   z-index: 2;
+}
+
+.project-footer {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: baseline;
+  gap: 1rem;
+  padding: 1rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.project-footer a {
+  color: inherit;
+  text-underline-offset: 0.18em;
+}
+
+.project-footer a:hover {
+  color: var(--accent-strong);
 }
 
 .topbar {

@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import { buildVersion } from "./build-version.mjs";
 import preact from "@preact/preset-vite";
 import { readFileSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, gzipSync } from "node:zlib";
@@ -6,9 +7,18 @@ import { resolve } from "node:path";
 
 const editionEntry = process.env.CONSTELLA_FRONTEND_MODE === "lab" ? "lab-main.tsx" : "main.tsx";
 
+const version = buildVersion();
+
 export default defineConfig({
   plugins: [
     preact(),
+    {
+      name: "build-version",
+      transformIndexHtml(html) {
+        const { label, url } = version;
+        return html.replace("<span data-build-version></span>", url ? `<a href="${url}">${label}</a>` : `<span>${label}</span>`);
+      },
+    },
     {
       name: "stream-entry",
       apply: "build",
