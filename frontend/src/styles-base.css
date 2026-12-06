@@ -194,10 +194,8 @@ a:focus-visible {
   text-decoration: none;
 }
 
-.project-repo {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35em;
+.project-repo svg {
+  vertical-align: middle;
 }
 
 .project-footer a:hover {
