@@ -213,3 +213,14 @@ COUNT=20 ./scripts/dev/bench_probe.sh
 ```bash
 curl -s http://127.0.0.1:8765/api/cluster/snapshot
 ```
+
+节点的实时 CPU 和物理内存由 `GET /api/cluster/snapshot` 和 `/ws/cluster?mode=delta` 的 `nodes[].host` 提供。前端可以直接使用 WebSocket 的首个完整快照，再应用后续节点补丁。
+
+| 字段 | 含义 |
+| --- | --- |
+| `cpu_percent` | 整机 CPU 忙碌百分比（0–100），按相邻采样计算，空闲和 I/O 等待均不计入忙碌 |
+| `cpu_cores` | 在线逻辑 CPU 数 |
+| `memory_used_mb`、`memory_total_mb` | 已用和总物理内存，单位 MiB，已用量按 MemTotal 减 MemAvailable 计算 |
+| `memory_percent` | 已用物理内存占比（0–100） |
+
+单项不可用时为 `null`，包括 agent 首次采样时的 CPU 占比。旧版 agent 或失去实时数据的节点在完整快照中省略 `host`，在节点补丁中以 `host: null` 清除旧值。上述指标只保存在 manager 内存中。

@@ -2,6 +2,7 @@ mod ascend;
 mod control;
 mod fallback;
 mod gpm;
+mod host;
 mod nvidia;
 mod procfs;
 
@@ -58,6 +59,7 @@ async fn main() -> Result<(), Error> {
         .eq_ignore_ascii_case("aggregate")
         .then(|| env::var("USER").unwrap_or_default());
     let mut sampler = Sampler {
+        host: host::HostSampler::default(),
         aggregate,
         backend,
         active: None,
@@ -280,6 +282,7 @@ enum ActiveSampler {
 }
 
 struct Sampler {
+    host: host::HostSampler,
     aggregate: Option<String>,
     backend: Backend,
     active: Option<ActiveSampler>,
@@ -289,6 +292,7 @@ struct Sampler {
 impl Sampler {
     async fn sample(&mut self, settings: Settings) -> Sample {
         let mut sample = self.raw_sample(settings).await;
+        sample.host = Some(self.host.sample());
         if let Some(user) = self.aggregate.as_ref() {
             for gpu in &mut sample.gpus {
                 procfs::aggregate(gpu, user);

@@ -1,5 +1,5 @@
 use axum::{body::Bytes, extract::ws::Utf8Bytes};
-use constella_protocol::{Gpu, Sample, Settings, unix_time};
+use constella_protocol::{Gpu, HostMetrics, Sample, Settings, unix_time};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Write;
@@ -137,6 +137,7 @@ struct Node {
     static_rev: u64,
     proc_rev: u64,
     proc_static_rev: u64,
+    host: Option<HostMetrics>,
     sample: Arc<Sample>,
     history: BTreeMap<String, Series>,
 }
@@ -167,13 +168,20 @@ impl Node {
         (status, Some(stale))
     }
 
+    fn live_host(&self, status: &str) -> Option<&HostMetrics> {
+        match status {
+            "online" | "error" => self.host.as_ref(),
+            _ => None,
+        }
+    }
+
     fn output<'a>(
         &'a self,
         node_id: &'a str,
         settings: Settings,
         status: &'static str,
     ) -> NodeOutput<'a> {
-        NodeOutput::new(
+        let mut output = NodeOutput::new(
             NodeMetadata {
                 node_id,
                 hostname: &self.hostname,
@@ -185,7 +193,9 @@ impl Node {
             settings,
             status,
             Some(&self.history),
-        )
+        );
+        output.host = self.live_host(status);
+        output
     }
 }
 
@@ -236,6 +246,8 @@ struct Hardware<'a> {
 
 #[derive(Serialize)]
 struct NodeOutput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<&'a HostMetrics>,
     #[serde(flatten)]
     metadata: NodeMetadata<'a>,
     status: &'static str,
@@ -277,6 +289,7 @@ impl<'a> NodeOutput<'a> {
             })
             .collect();
         Self {
+            host: None,
             metadata,
             status,
             refresh_interval: settings.refresh_interval,
@@ -410,6 +423,7 @@ impl Cluster {
             static_rev: 1,
             proc_rev: 1,
             proc_static_rev: 1,
+            host: None,
             sample: Arc::new(Sample {
                 source: "agent".into(),
                 ..Sample::default()
@@ -424,6 +438,7 @@ impl Cluster {
         node.last_seen = Instant::now();
         node.received_at = unix_time();
         node.seq = None;
+        node.host = None;
         self.bump();
     }
 
@@ -492,6 +507,8 @@ impl Cluster {
         if procs_changed {
             node.proc_rev = node.proc_rev.wrapping_add(1);
         }
+        // Only the live cluster owns host metrics. The shared sample also feeds SQLite.
+        node.host = sample.host.take();
         let sample = Arc::new(sample);
         node.sample = sample.clone();
         node.seq = Some(seq);
@@ -642,6 +659,7 @@ impl Cluster {
                         .map(|gpu| GpuDelta::from_gpu(gpu, proc_mode))
                         .collect();
                     delta_nodes.push(DeltaNode::Patch(NodePatch {
+                        host: node.live_host(status),
                         node_id: id,
                         seq: node.seq.unwrap_or_default(),
                         status,
@@ -914,6 +932,7 @@ enum DeltaNode<'a> {
 
 #[derive(Serialize)]
 struct NodePatch<'a> {
+    host: Option<&'a HostMetrics>,
     node_id: &'a str,
     seq: u64,
     status: &'static str,
@@ -1170,6 +1189,25 @@ mod tests {
         assert_eq!(skipped["nodes"][0]["history"]["node:GPU-0"]["gpu"], serde_json::json!([20.0,85.0,90.0,40.0,50.0]));
         assert_eq!(first_val["history"], first_val["nodes"][0]["history"]);
 
+    }
+
+    #[test]
+    fn host_metrics_are_live_only_and_cleared_for_legacy_samples() {
+        let cluster = Cluster::default();
+        cluster.connect("node".into(), "host".into(), "test".into(), 1);
+        let settings = Settings::new(1.0, 5.0).unwrap();
+        let sample = |host| Sample { sampled_at: 1.0, host, ..Sample::default() };
+        let host = HostMetrics { cpu_percent: Some(25.0), ..HostMetrics::default() };
+        let for_storage = cluster.ingest("node", 1, 1, sample(Some(host))).unwrap();
+        assert!(for_storage.host.is_none());
+        let mut state = DeltaState::default();
+        let read = |payload: ClusterPayload| serde_json::from_slice::<serde_json::Value>(&payload.json).unwrap();
+        assert_eq!(read(cluster.delta(settings, &mut state))["nodes"][0]["host"]["cpu_percent"], 25.0);
+        cluster.ingest("node", 1, 2, sample(None)).unwrap();
+        let delta = read(cluster.delta(settings, &mut state));
+        assert_eq!(delta["delta"], true);
+        assert_eq!(delta["nodes"][0].get("host"), Some(&serde_json::Value::Null));
+        assert!(read(cluster.snapshot(settings))["nodes"][0].get("host").is_none());
     }
 
     fn status(payload: &ClusterPayload) -> String {

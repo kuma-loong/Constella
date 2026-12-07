@@ -131,7 +131,19 @@ pub struct Account {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HostMetrics {
+    pub cpu_percent: Option<f64>,
+    pub cpu_cores: Option<u32>,
+    // Memory sizes use MiB, matching the GPU API.
+    pub memory_used_mb: Option<f64>,
+    pub memory_total_mb: Option<f64>,
+    pub memory_percent: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Sample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostMetrics>,
     pub sampled_at: f64,
     pub elapsed_ms: f64,
     pub source: String,
