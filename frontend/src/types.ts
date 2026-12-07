@@ -81,6 +81,14 @@ export type GpuInfo = {
   telemetry_errors?: Record<string, string>;
 };
 
+export type HostMetrics = {
+  cpu_percent?: number | null;
+  cpu_cores?: number | null;
+  memory_used_mb?: number | null;
+  memory_total_mb?: number | null;
+  memory_percent?: number | null;
+};
+
 export type NodeTotals = {
   gpu_count: number;
   accelerator_count: number;
@@ -106,6 +114,7 @@ export type NodeSnapshot = {
   status: "online" | "stale" | "offline" | "error" | string;
   source: string;
   gpus: GpuInfo[];
+  host?: HostMetrics | null;
   totals: NodeTotals;
   error?: string | null;
   telemetry_errors?: Record<string, string>;
@@ -129,6 +138,7 @@ export type ClusterSnapshot = {
     online_node_count: number;
     stale_node_count: number;
     offline_node_count: number;
+    host?: HostMetrics | null;
   };
   history: Record<string, Record<string, number[]>>;
 };

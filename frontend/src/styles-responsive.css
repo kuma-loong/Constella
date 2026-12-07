@@ -9,14 +9,21 @@
   }
 }
 
-@media (max-width: 1240px) {
-  .topbar {
-    grid-template-columns: minmax(280px, 1fr) auto;
+@media (max-width: 1080px) {
+  .topbar-main {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0 16px;
   }
 
   .top-nav {
     grid-column: 1 / -1;
     grid-row: 2;
+    height: 42px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  }
+
+  .nav-link {
+    height: 42px;
   }
 
   .status-cluster {
@@ -27,7 +34,27 @@
 
 @media (max-width: 1100px) {
   .summary-grid {
-    grid-template-columns: repeat(3, minmax(170px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .summary-cell {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .summary-cell:first-child {
+    padding-left: 18px;
+  }
+
+  .summary-cell:last-child {
+    padding-right: 18px;
+  }
+
+  .summary-cell:nth-child(3n) {
+    border-right: 0;
+  }
+
+  .summary-cell:nth-child(n + 4) {
+    border-bottom: 0;
   }
 
   .fabric-node-grid {
@@ -50,7 +77,6 @@
     position: static;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
 }
 
 @media (max-width: 760px) {
@@ -64,74 +90,125 @@
   .shell {
     --panel-gap: 20px;
     --grid-gap: 14px;
-    padding-top: 20px;
+    padding-top: 18px;
     padding-bottom: 44px;
   }
 
-  .topbar {
+  .topbar-main {
     display: flex;
-    align-items: stretch;
     flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
     min-height: 0;
+    padding: 8px 16px 0;
   }
 
-  .brand p {
-    max-width: 100%;
+  .brand-link {
+    height: 36px;
   }
 
-  .top-nav,
-  .status-cluster,
-  .refresh-control {
-    width: calc(100vw - 32px) !important;
-    max-width: calc(100vw - 32px);
+  .top-nav {
+    height: 40px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  }
+
+  .nav-link {
+    height: 40px;
+    padding: 0 9px;
+  }
+
+  .node-rail-inner {
+    padding: 0 16px;
+    gap: 8px;
+  }
+
+  .node-rail-list {
+    scrollbar-width: none;
+  }
+
+  .node-rail-list::-webkit-scrollbar {
+    display: none;
   }
 
   .status-cluster {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+    padding-bottom: 8px;
+  }
+
+  .refresh-control {
+    flex: 1 1 160px;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    justify-content: stretch;
-    width: 100%;
-    min-width: 0;
-  }
-
-  .refresh-control {
-    grid-column: 1 / -1;
-  }
-
-  .refresh-control {
-    width: 100%;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .live-pill {
-    grid-column: 1 / -1;
-    justify-content: center;
-    min-width: 0;
-  }
-
-  .theme-button {
-    grid-column: 1;
-    width: 100%;
-  }
-
-  #pauseButton {
-    grid-column: 2;
-  }
-
-  #refreshButton {
-    grid-column: 3;
-  }
-
-  .icon-button {
-    width: 100%;
-    min-width: 0;
   }
 
   .refresh-option {
     min-width: 0;
+    padding: 0 4px;
   }
 
-  .summary-grid,
+  .live-toggle {
+    flex: 0 0 auto;
+  }
+
+  .toolbar-actions {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .summary-cell {
+    min-height: 98px;
+    padding: 12px 12px 13px;
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .summary-cell:first-child {
+    padding-left: 2px;
+  }
+
+  .summary-cell:nth-child(3n) {
+    border-right: 1px solid var(--border);
+  }
+
+  .summary-cell:nth-child(odd) {
+    padding-left: 2px;
+  }
+
+  .summary-cell:nth-child(even) {
+    padding-right: 2px;
+    border-right: 0;
+  }
+
+  .summary-cell:nth-child(n + 4) {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .summary-cell:last-child {
+    grid-column: 1 / -1;
+    padding-inline: 2px;
+    border-right: 0;
+    border-bottom: 0;
+  }
+
+  .summary-value strong {
+    font-size: calc(clamp(19px, 5.2vw, 23px) * var(--font-scale));
+  }
+
+  .mini-ring {
+    width: 28px;
+    height: 28px;
+  }
+
   .gpu-grid,
   .fabric-node-grid {
     grid-template-columns: 1fr;

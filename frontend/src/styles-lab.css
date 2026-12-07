@@ -419,15 +419,21 @@
 .lab-user-menu summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-width: 126px;
-  height: 38px;
-  padding: 0 9px 0 5px;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px 0 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
+  color: var(--text);
   background: var(--surface);
   cursor: pointer;
   list-style: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lab-user-menu summary:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-raised);
 }
 
 .lab-user-menu summary::-webkit-details-marker {
@@ -438,8 +444,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--radius-round);
   color: var(--accent-strong);
   background: var(--accent-soft);
@@ -451,17 +457,20 @@
 .lab-user-summary strong,
 .lab-user-summary small {
   display: block;
-  max-width: 100px;
+  max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .lab-user-summary strong {
-  font-size: calc(11px * var(--font-scale));
+  font-size: calc(12px * var(--font-scale));
+  font-weight: 650;
+  line-height: 1.1;
 }
 
 .lab-user-summary small {
+  display: none;
   color: var(--muted);
   font-size: calc(10px * var(--font-scale));
 }
@@ -605,14 +614,21 @@
   to { transform: translateX(122%); }
 }
 
-@media (max-width: 1550px) {
-  :root[data-edition="lab"] .topbar {
-    grid-template-columns: minmax(280px, 1fr) auto;
+@media (max-width: 1180px) {
+  :root[data-edition="lab"] .topbar-main {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0 16px;
   }
 
   :root[data-edition="lab"] .top-nav {
     grid-column: 1 / -1;
     grid-row: 2;
+    height: 42px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  }
+
+  :root[data-edition="lab"] .nav-link {
+    height: 42px;
   }
 
   :root[data-edition="lab"] .status-cluster {
@@ -655,14 +671,13 @@
   }
 
   .lab-fill-row label,
-  .lab-button,
-  .lab-user-menu,
-  .lab-user-menu summary {
+  .lab-button {
     width: 100%;
   }
 
-  .lab-user-menu {
-    grid-column: 1 / -1;
+  .lab-user-menu,
+  .lab-user-menu summary {
+    width: auto;
   }
 
   .lab-user-popover {
