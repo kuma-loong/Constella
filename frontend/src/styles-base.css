@@ -1256,7 +1256,6 @@ a:focus-visible {
 
 .node-connection-notice.is-stale { --danger: var(--warn); }
 .gpu-card.is-offline { filter: saturate(0); border-top-color: var(--border); }
-.gpu-card.is-offline .gpu-index { color: var(--muted); }
 .last-sample-label { padding: 2px 5px; margin-left: 6px; color: var(--text-soft); background: var(--surface); border: 1px solid var(--border); font-size: calc(9px * var(--font-scale)); letter-spacing: .06em; }
 
 .fabric-chip.is-idle {
@@ -1300,19 +1299,6 @@ a:focus-visible {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-}
-
-.gpu-index {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-label);
-  color: var(--text);
-  background: var(--surface-sunken);
-  font-size: calc(12px * var(--font-scale));
-  font-weight: 750;
-  line-height: 1.3;
 }
 
 .gpu-card h3 {

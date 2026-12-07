@@ -859,10 +859,10 @@ export const GpuCard = memo(function GpuCard({
     <article class={`gpu-card ${node.status === "offline" ? "is-offline" : ""}`}>
       <div class="gpu-head">
         <div>
-          <span class="gpu-index" title={gpu.uuid}>
+          <span class="gpu-pill" title={gpu.uuid}>
             {isDualDie ? `Card ${gpu.card_id} · Die ${gpu.die_id ?? gpu.index}` : `${accelerator}${gpu.index}`}
-            {node.status === "offline" ? <span class="last-sample-label">LAST SAMPLE</span> : null}
           </span>
+          {node.status === "offline" ? <span class="last-sample-label">LAST SAMPLE</span> : null}
           <h3>{compactGpuName(gpu.name)}</h3>
           <p>{subtitle || gpu.uuid}</p>
         </div>
