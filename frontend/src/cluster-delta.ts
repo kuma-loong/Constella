@@ -3,6 +3,7 @@ import type {
   ClusterSnapshot,
   GpuInfo,
   GpuProcess,
+  HostMetrics,
   NodeSnapshot,
   NodeTotals,
   OtherUserMemory,
@@ -65,6 +66,7 @@ type NodePatch = {
   refresh_interval: number;
   process_interval: number;
   error?: string | null;
+  host?: HostMetrics | null;
   totals: NodeTotals;
   procs_changed?: boolean;
   gpus: GpuDelta[];
@@ -205,6 +207,7 @@ function applyNodePatch(prev: NodeSnapshot, patch: NodePatch): NodeSnapshot {
     refresh_interval: patch.refresh_interval,
     process_interval: patch.process_interval,
     error: patch.error ?? null,
+    host: patch.host !== undefined ? patch.host : prev.host,
     totals: patch.totals,
     gpus,
     history,

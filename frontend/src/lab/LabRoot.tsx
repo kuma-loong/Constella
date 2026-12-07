@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import App from "../App";
 import { AUTHENTICATION_REQUIRED, requestAuthentication } from "../requests";
 import type { AppExtension, AppRoute, ExtensionRoute } from "../app-extension";
-import { Icon } from "../components";
 import { LAB_HEADERS, LabApiError, labRequest } from "./api";
 import { lazy, Suspense } from "preact/compat";
 import { OnboardingDialog } from "./OnboardingDialog";
@@ -134,8 +133,8 @@ function canonicalLabPath(pathname: string, canManageLab: boolean): string | nul
 
 function LabNavigation({ route, canManageLab }: { route: AppRoute; canManageLab: boolean }) {
   return <>
-    <a class={`nav-link ${route.kind === "extension" && ["profile", "account"].includes(route.key) ? "is-active" : ""}`} aria-current={route.kind === "extension" && ["profile", "account"].includes(route.key) ? "page" : undefined} href="/profile"><Icon name="users" /><span>Profile</span></a>
-    {canManageLab ? <a class={`nav-link ${route.kind === "extension" && route.key === "management" ? "is-active" : ""}`} aria-current={route.kind === "extension" && route.key === "management" ? "page" : undefined} href="/management"><Icon name="database" /><span>Lab management</span></a> : null}
+    <a class={`nav-link ${route.kind === "extension" && ["profile", "account"].includes(route.key) ? "is-active" : ""}`} aria-current={route.kind === "extension" && ["profile", "account"].includes(route.key) ? "page" : undefined} href="/profile"><span>Profile</span></a>
+    {canManageLab ? <a class={`nav-link ${route.kind === "extension" && route.key === "management" ? "is-active" : ""}`} aria-current={route.kind === "extension" && route.key === "management" ? "page" : undefined} href="/management"><span>Lab management</span></a> : null}
   </>;
 }
 

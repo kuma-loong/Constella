@@ -13,8 +13,6 @@ import {
   fabricNodeSizeClass,
   fmtLatency,
   formatInterval,
-  maxClusterLatency,
-  nodeHealthPercent,
   sameInterval,
   statusClass,
   tempClass,
@@ -24,7 +22,7 @@ import { buildProcessView, type ProcessDetail } from "./process-details";
 import { ProcessDrawer } from "./ProcessDrawer";
 import { lastSampleAge, NodeStatusSeal } from "./NodeConnectionState";
 import { metricAvailable, reportingCount, telemetryIssues } from "./telemetry-health";
-import type { ClusterSnapshot, GpuInfo, LiveState, NodeSnapshot, ThemeMode } from "./types";
+import type { ClusterSnapshot, GpuInfo, HostMetrics, LiveState, NodeSnapshot, ThemeMode } from "./types";
 
 export type HeaderProps = {
   snapshot: ClusterSnapshot | null;
@@ -48,7 +46,6 @@ export type HeaderProps = {
 export function Header({
   snapshot,
   route,
-  selectedNode,
   themeMode,
   liveState,
   refreshIntervals,
@@ -64,61 +61,85 @@ export function Header({
   extraActions,
 }: HeaderProps) {
   const themeIcon = themeMode === "system" ? "monitor" : themeMode === "dark" ? "moon" : "sun";
-  const pauseTitle = paused ? "Resume stream" : "Pause stream";
+  const pauseTitle = paused ? "Resume live stream" : "Pause live stream";
+  const liveLabel = liveStateLabel(liveState);
   return (
     <header class="topbar">
-      <div class="brand">
-        <a class="brand-mark" href="/overview" aria-label="Constella overview">
-          <img class="brand-logo" src="/logo.svg?v=20260825" alt="" />
-        </a>
-        <div>
-          <h1>
-            <a href="/overview">Constella</a>
-          </h1>
-          <p>{headerLine(snapshot, route.kind === "extension" ? { kind: "overview" } : route, selectedNode)}</p>
+      <div class="topbar-main">
+        <div class="brand">
+          <a class="brand-link" href="/overview" aria-label="Constella overview">
+            <img class="brand-logo" src="/logo.svg?v=20260825" alt="" />
+            <span class="brand-name">Constella</span>
+          </a>
+        </div>
+
+        <Nav route={route} extraNavigation={extraNavigation} />
+
+        <div class="status-cluster">
+          {canManageSettings ? (
+            <RefreshControl
+              intervals={refreshIntervals}
+              selected={selectedRefreshInterval}
+              disabled={refreshPending}
+              onSelect={onRefreshInterval}
+            />
+          ) : null}
+          <button
+            class={`live-toggle is-${liveState}`}
+            type="button"
+            aria-pressed={paused ? "true" : "false"}
+            aria-label={`${liveLabel} — ${pauseTitle}`}
+            title={pauseTitle}
+            onClick={onPause}
+          >
+            <span class="live-dot" aria-hidden="true" />
+            <span class="live-label">{liveLabel}</span>
+            <span class="live-action" aria-hidden="true">
+              <Icon name={paused ? "play" : "pause"} />
+            </span>
+          </button>
+          <div class="toolbar-actions">
+            <button
+              class="icon-button"
+              type="button"
+              aria-label="Refresh snapshot"
+              title="Refresh snapshot"
+              onClick={onRefresh}
+            >
+              <Icon name="refresh-cw" />
+            </button>
+            <button
+              class="icon-button theme-button"
+              type="button"
+              aria-label={`Theme: ${themeMode}`}
+              title={`Theme: ${themeMode}`}
+              onClick={onTheme}
+            >
+              <Icon name={themeIcon} />
+            </button>
+          </div>
+          {extraActions}
         </div>
       </div>
 
-      <Nav snapshot={snapshot} route={route} extraNavigation={extraNavigation} />
-
-      <div class="status-cluster">
-        {canManageSettings ? (
-          <RefreshControl
-            intervals={refreshIntervals}
-            selected={selectedRefreshInterval}
-            disabled={refreshPending}
-            onSelect={onRefreshInterval}
-          />
-        ) : null}
-        <button
-          class="icon-button theme-button"
-          type="button"
-          aria-label={`Theme: ${themeMode}`}
-          title={`Theme: ${themeMode}`}
-          onClick={onTheme}
-        >
-          <Icon name={themeIcon} />
-        </button>
-        <span class={`live-pill is-${liveState}`}>
-          <span />
-          {liveState}
-        </span>
-        <button class="icon-button" type="button" aria-label={pauseTitle} title={pauseTitle} onClick={onPause}>
-          <Icon name={paused ? "play" : "pause"} />
-        </button>
-        <button
-          class="icon-button"
-          type="button"
-          aria-label="Refresh snapshot"
-          title="Refresh snapshot"
-          onClick={onRefresh}
-        >
-          <Icon name="refresh-cw" />
-        </button>
-        {extraActions}
-      </div>
+      <NodeRail snapshot={snapshot} route={route} />
     </header>
   );
+}
+
+function liveStateLabel(state: LiveState) {
+  switch (state) {
+    case "live":
+      return "Live";
+    case "paused":
+      return "Paused";
+    case "connecting":
+      return "Connecting";
+    case "offline":
+      return "Offline";
+    case "error":
+      return "Error";
+  }
 }
 
 export function RefreshControl({
@@ -157,11 +178,9 @@ export function RefreshControl({
 }
 
 export function Nav({
-  snapshot,
   route,
   extraNavigation,
 }: {
-  snapshot: ClusterSnapshot | null;
   route: AppRoute;
   extraNavigation?: ComponentChildren;
 }) {
@@ -172,36 +191,48 @@ export function Nav({
     <nav class="top-nav" aria-label="Primary navigation">
       <div class="nav-row nav-row-primary">
         <a class={`nav-link ${overviewActive ? "is-active" : ""}`} aria-current={overviewActive ? "page" : undefined} href="/overview">
-          <Icon name="list-tree" />
           <span>Overview</span>
         </a>
         <a class={`nav-link ${jobsActive ? "is-active" : ""}`} aria-current={jobsActive ? "page" : undefined} href="/jobs">
-          <Icon name="line-chart" />
           <span>Jobs</span>
         </a>
         <a class={`nav-link ${performanceActive ? "is-active" : ""}`} aria-current={performanceActive ? "page" : undefined} href="/performance">
-          <Icon name="activity" />
           <span>Performance</span>
         </a>
         {extraNavigation}
       </div>
-      <div class="nav-row nav-row-nodes" aria-label="Nodes">
-        {(snapshot?.nodes || []).map((node) => {
-          const active = route.kind === "node" && (route.nodeId === node.node_id || route.nodeId === node.hostname);
-          return (
-            <a
-              key={node.node_id}
-              class={`nav-link node-link ${active ? "is-active" : ""}`}
-              aria-current={active ? "page" : undefined}
-              href={`/nodes/${encodeURIComponent(node.node_id)}`}
-            >
-              <Icon name="server" />
-              <span>{node.node_id}</span>
-            </a>
-          );
-        })}
-      </div>
     </nav>
+  );
+}
+
+function NodeRail({ snapshot, route }: { snapshot: ClusterSnapshot | null; route: AppRoute }) {
+  const nodes = snapshot?.nodes || [];
+  if (!nodes.length) {
+    return null;
+  }
+  return (
+    <div class="node-rail">
+      <nav class="node-rail-inner" aria-label="Nodes">
+        <span class="node-rail-label">Nodes</span>
+        <div class="node-rail-list">
+          {nodes.map((node) => {
+            const active = route.kind === "node" && (route.nodeId === node.node_id || route.nodeId === node.hostname);
+            return (
+              <a
+                key={node.node_id}
+                class={`node-link ${active ? "is-active" : ""} is-${node.status}`}
+                aria-current={active ? "page" : undefined}
+                href={`/nodes/${encodeURIComponent(node.node_id)}`}
+                title={node.error || `${node.node_id} (${node.status})`}
+              >
+                <span class={`status-dot is-${node.status}`} aria-hidden="true" />
+                <span>{node.node_id}</span>
+              </a>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
   );
 }
 
@@ -217,11 +248,11 @@ export function Summary({
   if (!snapshot) {
     return (
       <>
-        <SkeletonMetric label="Nodes" value="waiting" meta="cluster snapshot" />
-        <SkeletonMetric label="GPU Avg" value="waiting" meta="realtime stream" />
-        <SkeletonMetric label="Memory" value="waiting" meta="aggregate usage" />
-        <SkeletonMetric label="Power" value="waiting" meta="cluster draw" />
-        <SkeletonMetric label="Tasks" value="waiting" meta="active workloads" />
+        <SkeletonSummary label="GPU" meta="cluster stream" tone="telemetry" />
+        <SkeletonSummary label="VRAM" meta="aggregate memory" tone="violet" />
+        <SkeletonSummary label="CPU" meta="host compute" tone="cyan" />
+        <SkeletonSummary label="RAM" meta="host memory" tone="green" />
+        <SkeletonSummary label="Power & Tasks" meta="draw and workloads" tone="amber" />
       </>
     );
   }
@@ -229,27 +260,52 @@ export function Summary({
     return <NodeSummary nodeId={route.nodeId} node={selectedNode} />;
   }
   const totals = snapshot.totals;
-  const gpus = snapshot.nodes.filter(node => node.status !== "offline").flatMap(node => node.gpus);
+  const gpus = snapshot.nodes.filter((node) => node.status !== "offline").flatMap((node) => node.gpus);
   const reporting = reportingCount(gpus, "utilization_gpu");
+  const acceleratorLabel = snapshot.nodes.some(isNpuNode) ? "Accelerator" : "GPU";
+  const allOnline = totals.node_count > 0 && totals.online_node_count === totals.node_count;
+  const healthText = allOnline
+    ? `${totals.online_node_count}/${totals.node_count} online`
+    : `${totals.online_node_count}/${totals.node_count} online${totals.offline_node_count ? ` · ${totals.offline_node_count} offline` : ""}${totals.stale_node_count ? ` · ${totals.stale_node_count} stale` : ""}`;
+  const clusterHost = aggregateClusterHost(snapshot);
+
   return (
     <>
-      <MetricCard
-        iconName="server"
-        label="Nodes"
-        value={`${totals.online_node_count} / ${totals.node_count}`}
-        meta={`${totals.stale_node_count} stale / ${totals.offline_node_count} offline`}
-        percent={nodeHealthPercent(totals)}
-        tone="green"
+      <SummaryCell
+        label={acceleratorLabel}
+        tone="telemetry"
+        value={reporting ? fmtPct(totals.avg_gpu_utilization) : "—"}
+        empty={!reporting}
+        right={<MiniRing percent={totals.avg_gpu_utilization} available={reporting > 0} tone="telemetry" />}
+        meta={
+          <span class="summary-node-tag">
+            <span class={`status-dot ${allOnline ? "is-online" : totals.online_node_count > 0 ? "is-stale" : "is-offline"}`} aria-hidden="true" />
+            <span>
+              {reporting < gpus.length
+                ? `${reporting}/${gpus.length} reporting · ${healthText}`
+                : `${clusterAcceleratorMeta(snapshot)} · ${healthText}`}
+            </span>
+          </span>
+        }
       />
-      <MetricCard
-        iconName="activity"
-        label={snapshot.nodes.some(isNpuNode) ? "Accelerator Avg" : "GPU Avg"}
-        value={reporting ? fmtPct(totals.avg_gpu_utilization) : "n/a"}
-        meta={reporting < gpus.length ? `${reporting}/${gpus.length} reporting` : clusterAcceleratorMeta(snapshot)}
-        percent={totals.avg_gpu_utilization}
-        tone="cyan"
+      <VramSummaryCell totals={totals} gpus={gpus} />
+      <HostCpuSummaryCell
+        host={clusterHost.host}
+        coverage={
+          clusterHost.cpuReporting > 0 && clusterHost.cpuReporting < clusterHost.totalOnline
+            ? `${clusterHost.cpuReporting}/${clusterHost.totalOnline} nodes`
+            : null
+        }
       />
-      <ResourceMetricCards totals={totals} gpus={gpus} />
+      <HostRamSummaryCell
+        host={clusterHost.host}
+        coverage={
+          clusterHost.memReporting > 0 && clusterHost.memReporting < clusterHost.totalOnline
+            ? `${clusterHost.memReporting}/${clusterHost.totalOnline} nodes`
+            : null
+        }
+      />
+      <PowerTasksSummaryCell totals={totals} gpus={gpus} />
     </>
   );
 }
@@ -258,135 +314,418 @@ export function NodeSummary({ nodeId, node }: { nodeId: string; node: NodeSnapsh
   if (!node) {
     return (
       <>
-        <MetricCard iconName="server" label="Node" value={nodeId} meta="not found" percent={0} tone="red" />
-        <MetricCard iconName="activity" label="GPU Avg" value="n/a" meta="0 GPUs" percent={0} tone="cyan" />
-        <MetricCard iconName="database" label="Memory Used" value="n/a" meta="n/a" percent={0} tone="violet" />
-        <MetricCard iconName="zap" label="Power" value="n/a" meta="n/a" percent={0} tone="amber" />
-        <MetricCard iconName="users" label="Tasks" value="0" meta="no active tasks" percent={0} tone="red" />
+        <SummaryCell
+          label="GPU"
+          tone="telemetry"
+          value="—"
+          empty
+          right={<MiniRing percent={0} available={false} tone="telemetry" />}
+          meta={
+            <span class="summary-node-tag">
+              <span class="status-dot is-offline" aria-hidden="true" />
+              <strong>{nodeId}</strong>
+              <span>· not found</span>
+            </span>
+          }
+        />
+        <SummaryCell label="VRAM" tone="violet" value="—" empty right={<MiniRing percent={0} available={false} tone="violet" />} meta="Unavailable" />
+        <SummaryCell label="CPU" tone="cyan" value="—" empty right={<MiniRing percent={0} available={false} tone="cyan" />} meta="Host CPU · unavailable" />
+        <SummaryCell label="RAM" tone="green" value="—" empty right={<MiniRing percent={0} available={false} tone="green" />} meta="Host RAM · unavailable" />
+        <SummaryCell label="Power & Tasks" tone="amber" value="—" empty meta="No active tasks" />
       </>
     );
   }
   const totals = node.totals;
   const reporting = reportingCount(node.gpus, "utilization_gpu");
-  const accelerator = node.source === "dcmi" || node.source === "npu-smi" ? "NPU" : "GPU";
+  const accelerator = isNpuNode(node) ? "NPU" : "GPU";
   if (node.status === "offline") {
-    const unavailable = [
-      { icon: "activity", label: `${accelerator} Avg` },
-      { icon: "database", label: "Memory Used" },
-      { icon: "zap", label: "Power" },
-      { icon: "users", label: "Tasks" },
-    ];
-    return <>
-      <MetricCard iconName="server" label="Node" value={node.node_id} meta="OFFLINE · last sample below" percent={0} tone="red" />
-      {unavailable.map(item => <MetricCard key={item.label} iconName={item.icon} label={item.label}
-        value="—" meta="Live reading unavailable" percent={0} tone="muted" />)}
-    </>;
+    return (
+      <>
+        <SummaryCell
+          label={accelerator}
+          tone="telemetry"
+          value="—"
+          empty
+          right={<MiniRing percent={0} available={false} tone="telemetry" />}
+          meta={
+            <span class="summary-node-tag">
+              <span class="status-dot is-offline" aria-hidden="true" />
+              <strong>{node.node_id}</strong>
+              <span>· offline</span>
+            </span>
+          }
+        />
+        <SummaryCell label="VRAM" tone="violet" value="—" empty right={<MiniRing percent={0} available={false} tone="violet" />} meta="Live reading unavailable" />
+        <SummaryCell label="CPU" tone="cyan" value="—" empty right={<MiniRing percent={0} available={false} tone="cyan" />} meta="Live reading unavailable" />
+        <SummaryCell label="RAM" tone="green" value="—" empty right={<MiniRing percent={0} available={false} tone="green" />} meta="Live reading unavailable" />
+        <SummaryCell label="Power & Tasks" tone="amber" value="—" empty meta="Last sample shown below" />
+      </>
+    );
   }
   return (
     <>
-      <MetricCard
-        iconName="server"
-        label="Node"
-        value={node.node_id}
-        meta={`${node.status} / ${node.hostname}`}
-        percent={node.status === "online" ? 100 : 0}
-        tone={node.status === "online" ? "green" : "red"}
+      <SummaryCell
+        label={accelerator}
+        tone="telemetry"
+        value={reporting ? fmtPct(totals.avg_gpu_utilization) : "—"}
+        empty={!reporting}
+        right={<MiniRing percent={totals.avg_gpu_utilization} available={reporting > 0} tone="telemetry" />}
+        meta={
+          <span class="summary-node-tag">
+            <span class={`status-dot is-${node.status}`} aria-hidden="true" />
+            <strong>{node.node_id}</strong>
+            <span>· {reporting < node.gpus.length ? `${reporting}/${node.gpus.length} reporting` : nodeAcceleratorMeta(node)}</span>
+          </span>
+        }
       />
-      <MetricCard
-        iconName="activity"
-        label={`${accelerator} Avg`}
-        value={reporting ? fmtPct(totals.avg_gpu_utilization) : "n/a"}
-        meta={reporting < node.gpus.length ? `${reporting}/${node.gpus.length} reporting` : nodeAcceleratorMeta(node)}
-        percent={totals.avg_gpu_utilization}
-        tone="cyan"
-      />
-      <ResourceMetricCards totals={totals} gpus={node.gpus} />
+      <VramSummaryCell totals={totals} gpus={node.gpus} />
+      <HostCpuSummaryCell host={node.host} />
+      <HostRamSummaryCell host={node.host} />
+      <PowerTasksSummaryCell totals={totals} gpus={node.gpus} />
     </>
   );
 }
 
-function ResourceMetricCards({ totals, gpus }: { totals: NodeSnapshot["totals"]; gpus: GpuInfo[] }) {
+function VramSummaryCell({ totals, gpus }: { totals: NodeSnapshot["totals"]; gpus: GpuInfo[] }) {
   const memoryReporting = reportingCount(gpus, "memory_used_mb", "memory_total_mb");
-  const powerReporting = reportingCount(gpus, "power_watts", "power_limit_watts");
-  const powerPercent = totals.power_limit_watts
-    ? (totals.power_watts / totals.power_limit_watts) * 100
-    : 0;
+  const pair = memoryReporting ? fmtGiBPair(totals.memory_used_mb, totals.memory_total_mb) : null;
   return (
-    <>
-      <MetricCard
-        iconName="database"
-        label="Memory Used"
-        value={memoryReporting ? `${fmtGiB(totals.memory_used_mb)} / ${fmtGiB(totals.memory_total_mb)}` : "n/a"}
-        meta={memoryReporting < gpus.length ? `${memoryReporting}/${gpus.length} reporting` : fmtPct(totals.avg_memory_utilization)}
-        percent={totals.avg_memory_utilization}
-        tone="violet"
-      />
-      <MetricCard
-        iconName="zap"
-        label="Power"
-        value={powerReporting ? `${totals.power_watts.toFixed(0)} W / ${totals.power_limit_watts.toFixed(0)} W` : "n/a"}
-        meta={powerReporting < gpus.length ? `${powerReporting}/${gpus.length} reporting` : totals.power_limit_watts ? fmtPct(powerPercent) : "n/a"}
-        percent={powerPercent}
-        tone="amber"
-      />
-      <MetricCard
-        iconName="users"
-        label="Tasks"
-        value={`${totals.active_processes}`}
-        meta={`max ${totals.max_temperature_c}°C`}
-        percent={Math.min(
-          100,
-          (totals.active_processes / Math.max(1, totals.gpu_count * 4)) * 100,
-        )}
-        tone="red"
-      />
-    </>
+    <SummaryCell
+      label="VRAM"
+      tone="violet"
+      value={pair ? pair.value : "—"}
+      unit={pair ? pair.unit : undefined}
+      empty={!pair}
+      right={<MiniRing percent={totals.avg_memory_utilization} available={memoryReporting > 0} tone="violet" />}
+      meta={
+        memoryReporting < gpus.length
+          ? `${memoryReporting}/${gpus.length} reporting`
+          : `${fmtPct(totals.avg_memory_utilization)} allocated`
+      }
+    />
   );
 }
 
-export function SkeletonMetric({ label, value, meta }: { label: string; value: string; meta: string }) {
+function HostCpuSummaryCell({ host, coverage }: { host?: HostMetrics | null; coverage?: string | null }) {
+  const cpuPct = finiteNumber(host?.cpu_percent);
+  const cores = finiteNumber(host?.cpu_cores);
+  const hasHost = host != null;
+  const metaParts: string[] = [];
+  if (cores != null && cores > 0) metaParts.push(`${Math.round(cores)} cores`);
+  if (cpuPct == null && hasHost) metaParts.push("sampling");
+  if (coverage) metaParts.push(coverage);
+  const meta = metaParts.length
+    ? metaParts.join(" · ")
+    : cpuPct != null
+      ? "Host CPU"
+      : "Host CPU · unavailable";
   return (
-    <article class="metric-card skeleton-card">
-      <div class="metric-icon" />
-      <div>
-        <span>{label}</span>
-        <strong>{value}</strong>
-        <small>{meta}</small>
+    <SummaryCell
+      label="CPU"
+      tone="cyan"
+      value={cpuPct != null ? fmtPct(cpuPct) : "—"}
+      empty={cpuPct == null}
+      right={<MiniRing percent={cpuPct ?? 0} available={cpuPct != null} tone="cyan" />}
+      meta={meta}
+    />
+  );
+}
+
+function HostRamSummaryCell({ host, coverage }: { host?: HostMetrics | null; coverage?: string | null }) {
+  const usedMb = finiteNumber(host?.memory_used_mb);
+  const totalMb = finiteNumber(host?.memory_total_mb);
+  const explicitPct = finiteNumber(host?.memory_percent);
+  const derivedPct = usedMb != null && totalMb != null && totalMb > 0 ? (usedMb / totalMb) * 100 : null;
+  const pct = explicitPct ?? derivedPct;
+  const pair = usedMb != null && totalMb != null && totalMb > 0 ? fmtGiBPair(usedMb, totalMb) : null;
+  const available = pair != null || pct != null;
+  const metaParts: string[] = [];
+  if (pair && pct != null) {
+    metaParts.push(`${fmtPct(pct)} used`);
+  } else if (!available) {
+    metaParts.push("Host RAM · unavailable");
+  } else {
+    metaParts.push("Host RAM");
+  }
+  if (coverage) metaParts.push(coverage);
+  return (
+    <SummaryCell
+      label="RAM"
+      tone="green"
+      value={pair ? pair.value : pct != null ? fmtPct(pct) : "—"}
+      unit={pair ? pair.unit : undefined}
+      empty={!available}
+      right={<MiniRing percent={pct ?? 0} available={pct != null} tone="green" />}
+      meta={metaParts.join(" · ")}
+    />
+  );
+}
+
+function PowerTasksSummaryCell({ totals, gpus }: { totals: NodeSnapshot["totals"]; gpus: GpuInfo[] }) {
+  const powerReporting = reportingCount(gpus, "power_watts", "power_limit_watts");
+  const powerPercent = totals.power_limit_watts ? (totals.power_watts / totals.power_limit_watts) * 100 : 0;
+  const pair = powerReporting ? fmtPowerPair(totals.power_watts, totals.power_limit_watts) : null;
+  const tempReporting = reportingCount(gpus, "temperature_c");
+  const tasksLabel = `${totals.active_processes} ${totals.active_processes === 1 ? "task" : "tasks"}`;
+  const powerMeta = powerReporting < gpus.length
+    ? `${powerReporting}/${gpus.length} reporting`
+    : totals.power_limit_watts
+      ? `${fmtPct(powerPercent)} TDP`
+      : null;
+  return (
+    <SummaryCell
+      label="Power & Tasks"
+      tone="amber"
+      value={pair ? pair.value : "—"}
+      unit={pair ? pair.unit : undefined}
+      empty={!pair}
+      right={
+        tempReporting ? (
+          <span class={`summary-temp ${tempClass(totals.max_temperature_c)}`}>
+            max {totals.max_temperature_c}°C
+          </span>
+        ) : null
+      }
+      meta={powerMeta ? `${tasksLabel} · ${powerMeta}` : tasksLabel}
+    />
+  );
+}
+
+type SummaryTone = "telemetry" | "violet" | "cyan" | "green" | "amber";
+
+function SkeletonSummary({ label, meta, tone = "telemetry" }: { label: string; meta: string; tone?: SummaryTone }) {
+  return (
+    <article class={`summary-cell skeleton-cell tone-${tone}`}>
+      <div class="summary-cell-top">
+        <span class="summary-label">
+          <span class="summary-dot" aria-hidden="true" />
+          {label}
+        </span>
+        <MiniRing percent={0} available={false} tone={tone} />
       </div>
+      <div class="summary-value">
+        <strong>—</strong>
+      </div>
+      <div class="summary-meta">{meta}</div>
     </article>
   );
 }
 
-export function MetricCard({
-  iconName,
+function SummaryCell({
   label,
-  value,
-  meta,
-  percent,
   tone,
+  value,
+  unit,
+  meta,
+  right,
+  empty = false,
 }: {
-  iconName: string;
   label: string;
+  tone: SummaryTone;
   value: string;
-  meta: string;
-  percent: number;
-  tone: string;
+  unit?: string;
+  meta: ComponentChildren;
+  right?: ComponentChildren;
+  empty?: boolean;
 }) {
   return (
-    <article class={`metric-card tone-${tone}`}>
-      <div class="metric-icon">
-        <Icon name={iconName} />
+    <article class={`summary-cell tone-${tone} ${empty ? "is-empty" : ""}`}>
+      <div class="summary-cell-top">
+        <span class="summary-label">
+          <span class="summary-dot" aria-hidden="true" />
+          {label}
+        </span>
+        {right ? <div class="summary-visual">{right}</div> : null}
       </div>
-      <div>
-        <span>{label}</span>
+      <div class="summary-value">
         <strong>{value}</strong>
-        <small>{meta}</small>
+        {unit ? <span class="summary-unit">{unit}</span> : null}
       </div>
-      <div class="metric-rail">
-        <span style={{ width: `${clamp(percent)}%` }} />
-      </div>
+      <div class="summary-meta">{meta}</div>
     </article>
   );
+}
+
+function MiniRing({
+  percent,
+  available = true,
+  tone = "telemetry",
+}: {
+  percent: number;
+  available?: boolean;
+  tone?: SummaryTone;
+}) {
+  const radius = 13;
+  const circumference = 2 * Math.PI * radius;
+  const value = available ? clamp(percent) : 0;
+  const dashOffset = circumference * (1 - value / 100);
+  const stateClass = !available ? "is-empty" : value >= 92 ? "is-hot" : "is-normal";
+  return (
+    <svg class={`mini-ring tone-${tone} ${stateClass}`} viewBox="0 0 34 34" aria-hidden="true">
+      <circle class="mini-ring-track" cx="17" cy="17" r={radius} />
+      {available && value > 0 ? (
+        <circle
+          class="mini-ring-fill"
+          cx="17"
+          cy="17"
+          r={radius}
+          stroke-dasharray={circumference.toFixed(2)}
+          stroke-dashoffset={dashOffset.toFixed(2)}
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function fmtCompactDecimal(value: number): string {
+  if (value >= 100) {
+    const rounded = Math.round(value * 10) / 10;
+    return Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1);
+  }
+  if (value >= 10) {
+    const rounded = Math.round(value * 10) / 10;
+    return Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1);
+  }
+  const rounded = Math.round(value * 100) / 100;
+  return Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(2);
+}
+
+function fmtGiBPair(usedMb: number, totalMb: number): { value: string; unit: string } {
+  const usedGiB = usedMb / 1024;
+  const totalGiB = totalMb / 1024;
+  if (totalGiB >= 1024) {
+    const usedTiB = usedGiB / 1024;
+    const totalTiB = totalGiB / 1024;
+    return {
+      value: fmtCompactDecimal(usedTiB),
+      unit: `/ ${fmtCompactDecimal(totalTiB)} TiB`,
+    };
+  }
+  return {
+    value: fmtCompactDecimal(usedGiB),
+    unit: `/ ${fmtCompactDecimal(totalGiB)} GiB`,
+  };
+}
+
+function fmtPowerPair(watts: number, limitWatts: number): { value: string; unit: string } {
+  if (limitWatts >= 10000 || watts >= 10000) {
+    const kw = watts / 1000;
+    const limitKw = limitWatts / 1000;
+    return {
+      value: fmtCompactDecimal(kw),
+      unit: limitKw > 0 ? `/ ${fmtCompactDecimal(limitKw)} kW` : "kW",
+    };
+  }
+  return {
+    value: watts.toFixed(0),
+    unit: limitWatts > 0 ? `/ ${limitWatts.toFixed(0)} W` : "W",
+  };
+}
+
+function aggregateClusterHost(snapshot: ClusterSnapshot): {
+  host: HostMetrics | null;
+  cpuReporting: number;
+  memReporting: number;
+  totalOnline: number;
+} {
+  const onlineNodes = snapshot.nodes.filter((node) => node.status !== "offline");
+  const backendHost = snapshot.totals.host;
+  if (
+    backendHost &&
+    (finiteNumber(backendHost.cpu_percent) != null ||
+      finiteNumber(backendHost.cpu_cores) != null ||
+      finiteNumber(backendHost.memory_used_mb) != null ||
+      finiteNumber(backendHost.memory_percent) != null)
+  ) {
+    return {
+      host: backendHost,
+      cpuReporting: finiteNumber(backendHost.cpu_percent) != null ? onlineNodes.length : 0,
+      memReporting:
+        finiteNumber(backendHost.memory_used_mb) != null || finiteNumber(backendHost.memory_percent) != null
+          ? onlineNodes.length
+          : 0,
+      totalOnline: onlineNodes.length,
+    };
+  }
+
+  let hasAnyHost = false;
+  let cpuWeightedSum = 0;
+  let cpuCoreWeight = 0;
+  let cpuSimpleSum = 0;
+  let cpuReporting = 0;
+  let coreSum = 0;
+  let coreCount = 0;
+  let memUsedSum = 0;
+  let memTotalSum = 0;
+  let memPairCount = 0;
+  let memPctSum = 0;
+  let memPctCount = 0;
+
+  for (const node of onlineNodes) {
+    const host = node.host;
+    if (!host) continue;
+    const cpu = finiteNumber(host.cpu_percent);
+    const cores = finiteNumber(host.cpu_cores);
+    const used = finiteNumber(host.memory_used_mb);
+    const total = finiteNumber(host.memory_total_mb);
+    const pct = finiteNumber(host.memory_percent);
+    if (cpu == null && cores == null && used == null && total == null && pct == null) continue;
+    hasAnyHost = true;
+    if (cpu != null) {
+      cpuSimpleSum += cpu;
+      cpuReporting += 1;
+      if (cores != null && cores > 0) {
+        cpuWeightedSum += cpu * cores;
+        cpuCoreWeight += cores;
+      }
+    }
+    if (cores != null && cores > 0) {
+      coreSum += cores;
+      coreCount += 1;
+    }
+    if (used != null && total != null && total > 0) {
+      memUsedSum += used;
+      memTotalSum += total;
+      memPairCount += 1;
+    } else if (pct != null) {
+      memPctSum += pct;
+      memPctCount += 1;
+    }
+  }
+
+  if (!hasAnyHost) {
+    return { host: null, cpuReporting: 0, memReporting: 0, totalOnline: onlineNodes.length };
+  }
+
+  const cpuPercent =
+    cpuReporting === 0
+      ? null
+      : cpuCoreWeight > 0 && coreCount >= cpuReporting
+        ? cpuWeightedSum / cpuCoreWeight
+        : cpuSimpleSum / cpuReporting;
+  const memoryPercent =
+    memPairCount > 0 && memTotalSum > 0
+      ? (memUsedSum / memTotalSum) * 100
+      : memPctCount > 0
+        ? memPctSum / memPctCount
+        : null;
+
+  return {
+    host: {
+      cpu_percent: cpuPercent,
+      cpu_cores: coreCount > 0 ? coreSum : null,
+      memory_used_mb: memPairCount > 0 ? memUsedSum : null,
+      memory_total_mb: memPairCount > 0 ? memTotalSum : null,
+      memory_percent: memoryPercent,
+    },
+    cpuReporting,
+    memReporting: memPairCount + memPctCount,
+    totalOnline: onlineNodes.length,
+  };
 }
 
 export function Fabric({ snapshot }: { snapshot: ClusterSnapshot }) {
@@ -781,21 +1120,6 @@ function sameProcess(left: ProcessDetail, right: ProcessDetail) {
 }
 
 export { Icon } from "./icons";
-
-function headerLine(snapshot: ClusterSnapshot | null, route: Route, selectedNode: NodeSnapshot | null) {
-  if (!snapshot) {
-    return "waiting for snapshot";
-  }
-  const totals = snapshot.totals;
-  if (route.kind === "node") {
-    return selectedNode
-      ? `${selectedNode.node_id} / ${selectedNode.status} / ${nodeAcceleratorMeta(selectedNode)} / ${selectedNode.status === "offline" ? `last sample ${lastSampleAge(selectedNode, snapshot.timestamp)}` : fmtLatency(selectedNode)} / seq ${selectedNode.seq}`
-      : `${route.nodeId} / node not found / ${totals.node_count} nodes`;
-  }
-  const latency = maxClusterLatency(snapshot);
-  const latencyText = latency === null ? "latency n/a" : `${latency.toFixed(0)} ms max`;
-  return `${totals.node_count} nodes / ${totals.online_node_count} online / ${clusterAcceleratorMeta(snapshot)} / ${latencyText} / seq ${snapshot.seq}`;
-}
 
 function clusterAcceleratorMeta(snapshot: ClusterSnapshot): string {
   const cards = snapshot.totals.card_count ?? snapshot.totals.gpu_count;

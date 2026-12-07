@@ -31,6 +31,7 @@ test("applyClusterMessage merges delta patches, updates 120-pt history ring, and
     nodes: [{
       node_id: "n0", hostname: "h0", seq: 1, sampled_at: 1000, received_at: 1000.01,
       refresh_interval: 1, process_interval: 5, status: "online", source: "nvml",
+      host: { cpu_percent: null, cpu_cores: 64, memory_used_mb: 131072, memory_total_mb: 524288, memory_percent: 25.0 },
       totals: {
         gpu_count: 1, accelerator_count: 1, card_count: 1, active_processes: 1,
         avg_gpu_utilization: 20, avg_memory_utilization: 50, memory_used_mb: 40960,
@@ -74,14 +75,19 @@ test("applyClusterMessage merges delta patches, updates 120-pt history ring, and
   assert.equal(snap2.nodes[0].gpus[0].processes, snap.nodes[0].gpus[0].processes); // preserved by reference!
   assert.deepEqual(snap2.nodes[0].history["n0:GPU-0"].gpu, [20, 75]);
   assert.equal(snap2.nodes[0].gpus[0].performance.metrics["nvidia.gpm.sm_active"], 72.5);
+  assert.deepEqual(snap2.nodes[0].performance_profiles, undefined);
+  assert.equal(snap2.nodes[0].host.cpu_percent, null); // first-sample null cpu_percent preserved when omitted
+  assert.equal(snap2.nodes[0].host.cpu_cores, 64);
+  assert.equal(snap2.nodes[0].host.memory_percent, 25.0);
   assert.deepEqual(snap2.nodes[0].gpus[0].performance.supported_metrics, ["nvidia.gpm.sm_active"]);
 
-  // Delta with compact pm metrics update (no cmdline resent)
+  // Delta with compact pm metrics update + updated host metrics
   const delta2 = {
     delta: true, ok: true, seq: 3, timestamp: 1002, totals: initial.totals,
     nodes: [{
       node_id: "n0", seq: 3, status: "online", sampled_at: 1002, received_at: 1002.01,
       elapsed_ms: 5, refresh_interval: 1, process_interval: 5, totals: initial.totals,
+      host: { cpu_percent: 41.2, cpu_cores: 64, memory_used_mb: 196608, memory_total_mb: 524288, memory_percent: 37.5 },
       gpus: [{
         u: 80, um: 70, mu: 52000, mf: 29920, mt: 81920, mp: 63.5,
         pw: 430, pl: 700, pp: 61.4, t: 63,
@@ -93,5 +99,20 @@ test("applyClusterMessage merges delta patches, updates 120-pt history ring, and
   assert.equal(snap3.nodes[0].gpus[0].processes[0].gpu_memory_mb, 12000);
   assert.equal(snap3.nodes[0].gpus[0].processes[0].runtime_seconds, 105);
   assert.equal(snap3.nodes[0].gpus[0].processes[0].cmdline, "python3 train.py");
+  assert.equal(snap3.nodes[0].host.cpu_percent, 41.2);
+  assert.equal(snap3.nodes[0].host.memory_percent, 37.5);
   assert.deepEqual(snap3.nodes[0].history["n0:GPU-0"].gpu, [20, 75, 80]);
+
+  // Delta with host: null explicitly clears stale host telemetry
+  const delta3 = {
+    delta: true, ok: true, seq: 4, timestamp: 1003, totals: initial.totals,
+    nodes: [{
+      node_id: "n0", seq: 4, status: "stale", sampled_at: 1003, received_at: 1003.01,
+      elapsed_ms: 5, refresh_interval: 1, process_interval: 5, totals: initial.totals,
+      host: null,
+      gpus: [{ u: 80 }],
+    }],
+  };
+  const snap4 = applyClusterMessage(snap3, JSON.stringify(delta3));
+  assert.equal(snap4.nodes[0].host, null);
 });
